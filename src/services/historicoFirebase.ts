@@ -2,9 +2,14 @@ import { onValue, ref, type Unsubscribe } from "firebase/database";
 import { FIREBASE_DATABASE_URL, obtenerDatabase } from "../config/firebase";
 import type { PuntoHistorico } from "../utils/historicoSensores";
 
-export type SensorHistorico = "temperatura" | "oxigeno";
+/** Sensores con histórico cada 5 min → gráfica 24 h (288 puntos). */
+export type SensorHistorico =
+  | "temperatura"
+  | "temperaturaExterna"
+  | "humedad"
+  | "oxigeno";
 
-const VENTANA_HISTORICO_MS = 7 * 24 * 60 * 60 * 1000;
+const VENTANA_HISTORICO_MS = 24 * 60 * 60 * 1000;
 const MAX_PUNTOS_GRAFICA = 288;
 
 function normalizarValorHistorico(valor: unknown): number | null {
@@ -118,7 +123,20 @@ export function suscribirHistoricoSensor(
   );
 }
 
-/** Clave del intervalo de 10 min actual (redondeado hacia abajo). */
+/** Clave del intervalo de 5 min (ESP32 y app). Formato: YYYYMMDDHHmm */
+export function claveIntervalo5Min(fecha = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  const minuto = Math.floor(fecha.getMinutes() / 5) * 5;
+  return (
+    String(fecha.getFullYear()) +
+    p(fecha.getMonth() + 1) +
+    p(fecha.getDate()) +
+    p(fecha.getHours()) +
+    p(minuto)
+  );
+}
+
+/** @deprecated Usar claveIntervalo5Min para sensores climáticos. */
 export function claveIntervalo10Min(fecha = new Date()): string {
   const p = (n: number) => String(n).padStart(2, "0");
   const minuto = Math.floor(fecha.getMinutes() / 10) * 10;
@@ -131,7 +149,7 @@ export function claveIntervalo10Min(fecha = new Date()): string {
   );
 }
 
-/** @deprecated Usar claveIntervalo10Min. Mantiene compatibilidad con claves horarias. */
+/** @deprecated Usar claveIntervalo10Min. */
 export function claveHoraActual(): string {
   return claveIntervalo10Min().slice(0, 10);
 }

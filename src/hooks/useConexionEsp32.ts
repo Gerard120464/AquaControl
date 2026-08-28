@@ -66,21 +66,24 @@ export function useConexionEsp32() {
     }
 
     setAccesoVerificado(true);
-    setPaso(2);
     setEstado("inicial");
-    setMensaje(
-      resultado.ids.length > 0
-        ? `${resultado.mensaje} Selecciona un tanque o agrega uno nuevo.`
-        : `${resultado.mensaje} Agrega un tanque para esta tarjeta.`,
-    );
 
     if (resultado.ids.length > 0) {
-      setTanqueSeleccionado((actual) =>
-        resultado.ids.includes(actual) ? actual : resultado.ids[0],
+      const id = resultado.ids[0];
+      setTanquesDisponibles(resultado.ids);
+      setTanqueSeleccionado(id);
+      setTanqueListo(true);
+      setPaso(2);
+      setMensaje(
+        `${resultado.mensaje} Ingresa RED y clave WiFi (paso 2) y envía a la tarjeta.`,
       );
     } else {
       setTanqueSeleccionado("");
       setTanqueListo(false);
+      setPaso(3);
+      setMensaje(
+        `${resultado.mensaje} Agrega un tanque (paso 3) y luego RED/clave WiFi.`,
+      );
     }
 
     return true;
@@ -89,8 +92,8 @@ export function useConexionEsp32() {
   const confirmarTanque = useCallback((id: string) => {
     setTanqueSeleccionado(id);
     setTanqueListo(true);
-    setPaso(3);
-    setMensaje(`Tanque ${id} listo. Ingresa RED y clave WiFi del campo.`);
+    setPaso(2);
+    setMensaje(`Tanque ${id} listo. Completa RED y clave WiFi (paso 2) y envía a la tarjeta.`);
   }, []);
 
   const agregarNuevoTanque = useCallback(async () => {
@@ -155,7 +158,9 @@ export function useConexionEsp32() {
     };
 
     setEstado("enviando_bluetooth");
-    setMensaje(`Enviando al ESP32: ${resumenIdentidadTarjeta(config)}`);
+    setMensaje(
+      `Enviando a la tarjeta… el PC cambia a AquaControl-Setup solo, envía y vuelve a tu WiFi.`,
+    );
 
     const resultado = await enviarConfiguracionTarjetaBluetooth(config);
 
@@ -167,18 +172,23 @@ export function useConexionEsp32() {
 
     setEstado("esperando_esp32");
     setMensaje(
-      "Usa portal WiFi AquaControl-Setup o Monitor Serie USB con la línea copiada.",
+      `${resultado.mensaje} Identidad: ${resumenIdentidadTarjeta(config)}. ` +
+        `Espera a que la tarjeta se una al WiFi del campo y reporte en Firebase.`,
     );
 
+    // El puente ya restauró el WiFi del PC; Firebase debe ser alcanzable.
     const online = await esperarTarjetaEnLinea(usuarioNorm, numeroTanque);
     if (!online) {
-      setEstado("error");
-      setMensaje("La tarjeta aún no reporta conexión. Revisa diagnóstico abajo.");
-      return false;
+      setEstado("esperando_esp32");
+      setMensaje(
+        `${resultado.mensaje} Aún no hay reporte en Firebase. Revisa que la RED/clave ` +
+          `sean correctas (2.4 GHz) y el diagnóstico abajo.`,
+      );
+      return true;
     }
 
     setEstado("conectado");
-    setMensaje(`Tarjeta configurada: ${resumenIdentidadTarjeta(config)}`);
+    setMensaje(`Tarjeta configurada por WiFi: ${resumenIdentidadTarjeta(config)}`);
     return true;
   }, [
     accesoVerificado,

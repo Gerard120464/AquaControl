@@ -1,50 +1,70 @@
-AquaControl ESP32 — instalación
+AquaControl ESP32 — lógica de arranque (38 pines)
 
-1. Copiar secrets.h.example → secrets.h y completar:
-   - USUARIO_FIREBASE (ej. GERARD — mismo que la app)
-   - API_KEY, DATABASE_URL, USER_EMAIL, USER_PASSWORD
-   - BORRAR_EEPROM_AL_INICIAR: pon 1 antes de subir para pedir config de nuevo
+ARRANQUE
+--------
+1. Lee EEPROM: RED, clave WiFi, tanque, USUARIO
+2. Si EEPROM válida → intenta conectar WiFi
+3. Si no hay EEPROM → portal AP 2 minutos (AquaControl-Setup / 192.168.4.1)
+4. Tras 2 min sin datos nuevos → opera con EEPROM si existe
+5. Sin EEPROM → "SISTEMA NO CONFIGURADO" y reinicio
 
-   Configuracion iPhone (Safari, sin PC):
-   1. Crea el tanque en la app (Configuracion) ANTES de configurar la tarjeta
-   2. WiFi iPhone -> AquaControl-Setup / aquacontrol
-   3. iOS debe mostrar "Iniciar sesion en la red Wi-Fi" (portal cautivo)
-      Si no aparece: Safari -> http://192.168.4.1 (sin https)
-   4. RED, clave WiFi 2.4 GHz, numero de tanque
-   5. Guardar y conectar -> vuelve al WiFi normal del iPhone
+WIFI + FIREBASE
+---------------
+- EEPROM y registro RED/clave en Firebase: SOLO si WiFi conecta OK
+- La tarjeta CREA nodos en Firebase (no la app):
+    /USUARIO/configurado, conectado
+    /USUARIO/TANQUES/T-0N/ ... (si no existe)
+- Si el tanque ya existe: actualiza /registro (RED, claveWifi, tanque, MAC)
+- USUARIO en secrets.h (USUARIO_FIREBASE)
 
-   IMPORTANTE iPhone:
-   - Bluetooth ESP32_BT NO funciona desde Safari ni desde la app web
-   - Usa siempre el portal WiFi AquaControl-Setup
-   - "Sin internet" en AquaControl-Setup es normal
+CONFIGURACIÓN (campo = WiFi local, no USB)
+-----------------------------------------
+1. Tarjeta en portal: WiFi AquaControl-Setup / aquacontrol → 192.168.4.1
+2. App (#/configurar-esp32) → Enviar por WiFi
+     GET http://192.168.4.1/aplicar?linea=RED,CLAVE_WIFI,TANQUE
+3. O formulario en http://192.168.4.1 (POST /guardar)
 
-   Tambien: Monitor Serie USB RED,CLAVE,numero (solo con PC)
+Formato:
+  RED,CLAVE_WIFI,TANQUE
+  Ejemplo: TITO,miWifi123,1
 
-2. Arduino IDE → ESP32 board → instalar librería "Firebase ESP Client"
+Opcional (5 campos):
+  RED,CLAVE_WIFI,USUARIO,CLAVE_APP,TANQUE
 
-   Opcional (borra toda la flash al subir):
-   Herramientas → Erase All Flash Before Sketch Upload → Enabled
+Monitor Serie USB solo para laboratorio.
 
-3. Flujo:
-   a) Admin crea GERARD/clave en Firebase
-   b) App: login + crear tanques (T-01, T-02…)
-   c) iPhone: portal WiFi AquaControl-Setup -> http://192.168.4.1
-   d) Tarjeta recibe: MiRed,passWiFi,1
-   e) Firmware verifica /GERARD/TANQUES/T-01 existe → escribe sensores
+RELOJ
+-----
+- Sin WiFi: hora local ESP32
+- Con WiFi: NTP (pool.ntp.org)
 
-Histórico 24 h (escrito por ESP32 cada lectura):
+Partition: Huge APP (3MB No OTA) si flash > 100%
 
-GERARD/TANQUES/T-01/
-  conectado: "1"
-  ultimoHeartbeat: "2026-07-09T12:30:00"   ← cada ~30 s (heartbeat)
-  temperatura: 13.2
-  historico/
-    temperatura/
-      2026070910: 13.1
-      2026070911: 13.4
-    oxigeno/
-      2026070910: 8.5
+SENSORES (GPIO)
+---------------
+DHT21 GPIO05 — temp. externa + humedad
+  sensores_dht21.h → valor actual cada 15 s; histórico cada 5 min
+  Firebase: /temperaturaExterna, /humedad
+  Histórico: historico/temperaturaExterna, historico/humedad
 
-Clave = YYYYMMDDHH (año mes día hora). Una lectura por hora.
+DS18B20 GPIO04 — temp. agua
+  sensores_ds18b20.h → valor actual cada 10 s; histórico cada 5 min
+  Firebase: /temperatura
+  Histórico: historico/temperatura (288 puntos = 24 h)
 
-secrets.h no se sube al repo (añadir a .gitignore si usas git en firmware).
+Gráficas app: últimas 24 h, un punto cada 5 min (AC_HISTORICO_5MIN_MS).
+
+Librerías Arduino IDE (Gestor):
+  - DHT sensor library (Adafruit) + Adafruit Unified Sensor
+  - OneWire (Paul Stoffregen)
+  - DallasTemperature (Miles Burton)
+
+Cableado: DS18B20 requiere resistencia pull-up 4.7k entre DATA y 3.3V.
+
+LEDS PCF8574 (P5-P7)
+--------------------
+P5 ON = WiFi del campo conectado
+P7 ON = esperando configuración (portal AquaControl-Setup)
+P6 ON = enviando datos a Firebase (sensores activos)
+Salidas AC P1-P3 y GPIO: OFF (SALIDAS_PCF_FORZADAS_OFF=1).
+Si P1-P3 siguen ON tras flashear, en pines_aquacontrol.h prueba PCF_AC_ACTIVO_LOW=0.

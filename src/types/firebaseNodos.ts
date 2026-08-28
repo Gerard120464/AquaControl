@@ -14,7 +14,8 @@
  *       ── Usuario (manual) ──
  *       nitritos, nitratos, amoniaco
  *       registro/  ← ficha de la tarjeta al vincularse (red, MAC…)
- *       historico/  ← tendencia temp/O2 cada 10 min (clave YYYYMMDDHHmm)
+ *       historico/  ← tendencia cada 5 min, gráfica 24 h (288 puntos)
+ *         temperatura, temperaturaExterna, humedad, oxigeno
  */
 
 export interface RegistroTarjetaFirebase {
@@ -42,6 +43,8 @@ export interface NodoTanqueFirebase {
   diagnostico?: DiagnosticoTarjetaFirebase;
   historico?: {
     temperatura?: Record<string, number>;
+    temperaturaExterna?: Record<string, number>;
+    humedad?: Record<string, number>;
     oxigeno?: Record<string, number>;
   };
   /** ESP32 */

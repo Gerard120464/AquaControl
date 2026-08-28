@@ -1,15 +1,39 @@
 /**
  * AquaControl ESP32 — firmware base
  *
- * Configuración tarjeta: RED,CLAVE_WIFI,USUARIO,CLAVE_APP,numeroTanque
- *   Ejemplo: TITO,wifiPass,GERARD,31910951,1 → tanque T-01
- *   Identidad tarjeta: USUARIO + RED + tanque
+ * ═══ CÓMO LLEGA LA CONFIGURACIÓN (campo = WiFi local, no USB) ═══
  *
- * La APP crea /{USUARIO}/TANQUES/T-0N/ en Firebase.
- * Esta tarjeta NO crea tanques; verifica que el nodo exista y escribe sensores.
+ *   A) App / navegador → WiFi AquaControl-Setup → http://192.168.4.1
+ *        GET  /aplicar?linea=RED,CLAVE,TANQUE   (desde la app)
+ *        POST /guardar                         (formulario del portal)
+ *   B) Monitor Serie USB (solo laboratorio / depuración)
+ *
+ * Formato corto (portal / app):
+ *   RED,CLAVE_WIFI,TANQUE
+ * Formato largo (opcional):
+ *   RED,CLAVE_WIFI,USUARIO,CLAVE_APP,TANQUE
+ *
+ * ═══ QUÉ SE GUARDA EN EEPROM (memoria flash interna) ═══
+ *
+ *   Dirección 0   → RED WiFi (32 bytes)
+ *   Dirección 32  → CLAVE WiFi (64 bytes)
+ *   Dirección 96  → número tanque (1 byte)
+ *   Dirección 97  → marca 0xA5 = configurado
+ *   Dirección 98  → USUARIO (16 bytes)
+ *
+ *   La CLAVE_APP no se guarda en EEPROM: se valida una vez contra Firebase
+ *   (validarClaveAppHttp) al recibir config nueva desde portal/USB/BT.
+ *
+ * ═══ FLUJO DESPUÉS DE RECIBIR CONFIG ═══
+ *
+ *   procesarLineaConfiguracion → parsearConfiguracionTarjeta (RAM)
+ *   → completarArranque → WiFi → validar clave app → guardarEnEEPROM
+ *   → Firebase → escribir sensores
  *
  * Requiere: secrets.h (ver secrets.h.example)
  * Librerías: Firebase ESP Client, BluetoothSerial, EEPROM, WiFi
+ *   DHT sensor library + Adafruit Unified Sensor (DHT21 GPIO05)
+ *   OneWire + DallasTemperature (DS18B20 GPIO04)
  */
 
 #include <Arduino.h>
@@ -25,10 +49,28 @@
 #include <time.h>
 
 #include "secrets.h"
+#include "aquacontrol_logica.h"
+#include "pines_aquacontrol.h"
+#include "salidas_ac.h"
+#include "sensores_dht21.h"
+#include "sensores_ds18b20.h"
 
 #ifndef BORRAR_EEPROM_AL_INICIAR
 #define BORRAR_EEPROM_AL_INICIAR 0
 #endif
+
+/** 1 = ciclo prueba salidas (sin WiFi/Firebase). 0 = operación normal. */
+#ifndef MODO_PRUEBA_SALIDAS
+#define MODO_PRUEBA_SALIDAS 0
+#endif
+
+/**
+ * Si los LEDs P5/P6/P7 no apagan (y P1-P3 sí), ya está PCF_LED_ACTIVO_HIGH=1
+ * en pines_aquacontrol.h. Si aún fallan, ponlo a 0.
+ */
+
+#define PRUEBA_SALIDAS_MS_ON  5000
+#define PRUEBA_SALIDAS_MS_OFF 5000
 
 // ==================== CONFIGURACIÓN ====================
 #define BT_NOMBRE "ESP32_BT"
@@ -48,18 +90,18 @@
 #define EEPROM_CLAVE_LEN     64
 
 #define BT_TIMEOUT_MS     120000
-#define WIFI_TIMEOUT_MS    15000
-#define HEARTBEAT_MS         30000
-#define HISTORICO_INTERVAL_MS 600000 // temp/O2: un punto cada 10 min
+#define WIFI_TIMEOUT_MS    AC_WIFI_TIMEOUT_MS
+#define HEARTBEAT_MS         AC_HEARTBEAT_MS
+#define HISTORICO_INTERVAL_MS AC_HISTORICO_MS
 
 const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = -18000;
 const int daylightOffset_sec = 0;
 
-// Pines sensores (ajustar según hardware)
-#define PIN_TEMPERATURA 26
+// Pines sensores: ver pines_aquacontrol.h
 
 // ==================== OBJETOS ====================
+SalidasAc salidasAc;
 BluetoothSerial SerialBT;
 WebServer portalWeb(80);
 DNSServer dnsPortal;
@@ -84,11 +126,21 @@ bool portalActivo = false;
 bool conexionPendiente = false;
 unsigned long ultimoHeartbeat = 0;
 unsigned long ultimoHistorico = 0;
+unsigned long ultimoDht21 = 0;
+unsigned long ultimoDs18b20 = 0;
+unsigned long ultimoHistorico5Min = 0;
 unsigned long ultimoAvisoConfig = 0;
+unsigned long ultimoEquipos = 0;
 unsigned long ultimoReintentoArranque = 0;
+unsigned long ultimoWifiRetry = 0;
+bool configRecibidaEnSesion = false;
+AcEstadoSistema estadoSistema = AC_ESTADO_INICIO;
+#define EQUIPOS_INTERVAL_MS 5000
 unsigned long pausaFirebaseHasta = 0;
 bool firebaseBeginHecho = false;
 String ultimoDiagnostico = "Iniciando...";
+bool datosSensoresActivos = false;
+unsigned long ultimoLeds = 0;
 
 // ==================== EEPROM ====================
 String leerEEPROM(int addr, int maxLen) {
@@ -135,6 +187,11 @@ void registrarRutasPortal();
 void servicioPortalClientes();
 bool completarArranque();
 bool procesarLineaConfiguracion(const String &data);
+void iniciarSalidasAc();
+void actualizarLedsEstado();
+void rutinaPruebaLedsSalidas();
+void procedimientoModoPrueba();
+void aplicarEquiposDesdeFirebase();
 
 const char PAGINA_CONFIG[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -151,28 +208,54 @@ input{width:100%;padding:12px;border-radius:8px;border:1px solid #2a3f5f;backgro
 button{width:100%;margin-top:18px;padding:14px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:1rem;font-weight:600}
 </style></head><body>
 <h1>Configurar tarjeta AquaControl</h1>
-<p><b>Clave de app</b> ≠ <b>clave WiFi</b>. La app verifica USUARIO en Firebase.</p>
+<p>USUARIO en <b>secrets.h</b>. Envía RED, clave WiFi y tanque.</p>
 <form method="POST" action="/guardar">
-<label>USUARIO (app)</label>
-<input name="usuario" required maxlength="15" autocomplete="off" placeholder="GERARD" style="text-transform:uppercase">
-<label>Clave de app (no es WiFi)</label>
-<input name="clave_app" type="password" required maxlength="31" placeholder="Clave en Firebase /GERARD/clave">
 <label>RED WiFi 2.4 GHz</label>
-<input name="red" required maxlength="31" autocomplete="off" placeholder="Ej. TITO">
+<input name="red" required maxlength="31" placeholder="Ej. TITO">
 <label>Clave WiFi</label>
-<input name="clave_wifi" type="password" required maxlength="63" placeholder="Contraseña de la red">
+<input name="clave_wifi" type="password" required maxlength="63">
 <label>Tanque Nº</label>
 <input name="tanque" type="number" min="1" max="99" value="1" required>
-<button type="submit">Verificar y conectar</button>
+<button type="submit">Conectar y registrar</button>
 </form>
+<p>USB: <code>RED,CLAVE,TANQUE</code></p>
 </body></html>
 )rawliteral";
 
 void enviarCabecerasPortal() {
+  portalWeb.sendHeader("Access-Control-Allow-Origin", "*");
+  portalWeb.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  portalWeb.sendHeader("Access-Control-Allow-Headers", "Content-Type");
   portalWeb.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   portalWeb.sendHeader("Pragma", "no-cache");
   portalWeb.sendHeader("Expires", "0");
   portalWeb.sendHeader("Connection", "close");
+}
+
+void handlePortalOptions() {
+  enviarCabecerasPortal();
+  portalWeb.send(204);
+}
+
+/** App → GET /aplicar?linea=RED,CLAVE,TANQUE  (WiFi local, sin USB) */
+void handlePortalAplicar() {
+  enviarCabecerasPortal();
+  String linea = portalWeb.arg("linea");
+  linea.trim();
+  if (linea.length() == 0) {
+    portalWeb.send(400, "text/plain", "Falta parametro linea");
+    return;
+  }
+
+  if (!procesarLineaConfiguracion(linea)) {
+    portalWeb.send(400, "text/plain", "Datos invalidos");
+    return;
+  }
+
+  Serial.println(">>> Config recibida desde APP / WiFi local");
+  portalWeb.send(200, "text/plain", "OK");
+  conexionPendiente = true;
+  configRecibidaEnSesion = true;
 }
 
 void handlePortalRoot() {
@@ -191,7 +274,10 @@ void handlePortalAndroid204() {
 
 void registrarRutasPortal() {
   portalWeb.on("/", HTTP_GET, handlePortalRoot);
+  portalWeb.on("/aplicar", HTTP_GET, handlePortalAplicar);
+  portalWeb.on("/aplicar", HTTP_OPTIONS, handlePortalOptions);
   portalWeb.on("/guardar", HTTP_POST, handlePortalGuardar);
+  portalWeb.on("/guardar", HTTP_OPTIONS, handlePortalOptions);
   portalWeb.on("/hotspot-detect.html", HTTP_GET, handlePortalCaptive);
   portalWeb.on("/library/test/success.html", HTTP_GET, handlePortalCaptive);
   portalWeb.on("/success.txt", HTTP_GET, handlePortalCaptive);
@@ -215,8 +301,12 @@ void handlePortalGuardar() {
   String usuarioForm = portalWeb.arg("usuario");
   String claveAppForm = portalWeb.arg("clave_app");
   String numStr = portalWeb.arg("tanque");
-  usuarioForm.toUpperCase();
-  String linea = red + "," + claveWifiForm + "," + usuarioForm + "," + claveAppForm + "," + numStr;
+  String linea;
+  if (usuarioForm.length() > 0 && claveAppForm.length() > 0) {
+    linea = red + "," + claveWifiForm + "," + usuarioForm + "," + claveAppForm + "," + numStr;
+  } else {
+    linea = red + "," + claveWifiForm + "," + numStr;
+  }
 
   if (!procesarLineaConfiguracion(linea)) {
     portalWeb.send(400, "text/html",
@@ -225,14 +315,17 @@ void handlePortalGuardar() {
     return;
   }
 
+  Serial.println(">>> Config recibida desde PORTAL WiFi");
+
   enviarCabecerasPortal();
   portalWeb.send(200, "text/html",
     "<html><body style='background:#0b1220;color:#e8eef8;font-family:system-ui;padding:24px'>"
-    "<h1>Guardado</h1><p>Verificando <b>" + usuarioFirebase + "</b> · RED <b>" + redWifi + "</b> · tanque " + String(numeroTanque) + ".</p>"
-    "<p>Espera unos segundos y vuelve al WiFi normal del iPhone.</p>"
-    "<p>Si falla, reconecta a <b>" AP_SSID "</b> e intenta de nuevo.</p></body></html>");
+    "<h1>Recibido</h1><p>Conectando WiFi <b>" + redWifi + "</b> tanque " +
+    String(numeroTanque) + "...</p>"
+    "<p>EEPROM se guarda solo si WiFi conecta.</p></body></html>");
 
   conexionPendiente = true;
+  configRecibidaEnSesion = true;
 }
 
 void iniciarPortalConfiguracion() {
@@ -255,6 +348,7 @@ void iniciarPortalConfiguracion() {
   dnsPortal.start(53, "*", WiFi.softAPIP());
 
   portalActivo = true;
+  actualizarLedsEstado();
   Serial.println("=== Portal iPhone (Safari) ===");
   Serial.print("AP activo: ");
   Serial.println(apOk ? "SI" : "NO");
@@ -292,6 +386,13 @@ void cargarDesdeEEPROM() {
   if (usuarioEeprom.length() > 0) {
     usuarioFirebase = usuarioEeprom;
   }
+
+  if (eepromValida() && redWifi.length() > 0) {
+    Serial.println("--- EEPROM cargada ---");
+    Serial.printf("  USUARIO=%s  RED=%s  TANQUE=%d\n",
+                  usuarioFirebase.c_str(), redWifi.c_str(), numeroTanque);
+    Serial.println("  (clave WiFi guardada, no se muestra por seguridad)");
+  }
 }
 
 void guardarEnEEPROM() {
@@ -300,7 +401,9 @@ void guardarEnEEPROM() {
   guardarEEPROMString(EEPROM_USUARIO_ADDR, usuarioFirebase, EEPROM_USUARIO_LEN);
   EEPROM.write(EEPROM_NUM_TANQUE, (uint8_t)numeroTanque);
   marcarEepromValida();
-  Serial.println("EEPROM guardada (WiFi + usuario).");
+  Serial.println("--- EEPROM guardada ---");
+  Serial.printf("  USUARIO=%s  RED=%s  TANQUE=%d  (addr 0/32/96/98)\n",
+                usuarioFirebase.c_str(), redWifi.c_str(), numeroTanque);
 }
 
 String idTanqueDesdeNumero(int numero) {
@@ -421,24 +524,64 @@ String extraerValorClaveJson(const String &json) {
 }
 
 // ==================== CONFIGURACION TARJETA ====================
+bool parsearLineaCortaRedClaveTanque(const String &data) {
+  int c1 = data.indexOf(',');
+  if (c1 < 0) return false;
+  int c2 = data.indexOf(',', c1 + 1);
+  if (c2 < 0) return false;
+
+  redWifi = data.substring(0, c1);
+  claveWifi = data.substring(c1 + 1, c2);
+  String numStr = data.substring(c2 + 1);
+  redWifi.trim();
+  claveWifi.trim();
+  numStr.trim();
+
+  numeroTanque = numStr.toInt();
+  if (redWifi.length() == 0 || claveWifi.length() == 0) return false;
+  if (numeroTanque < 1 || numeroTanque > 99) return false;
+
+  usuarioFirebase = String(USUARIO_FIREBASE);
+  usuarioFirebase.trim();
+  usuarioFirebase.toUpperCase();
+  requiereValidarClaveApp = false;
+  claveAppPendiente = "";
+  actualizarRutas();
+  return true;
+}
+
+int contarComas(const String &s) {
+  int n = 0;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    if (s[i] == ',') n++;
+  }
+  return n;
+}
+
 bool parsearConfiguracionTarjeta(const String &data) {
+  String linea = data;
+  linea.trim();
+  if (linea.length() == 0) return false;
+
+  int comas = contarComas(linea);
+  if (comas == 2) {
+  return parsearLineaCortaRedClaveTanque(linea);
+  }
+  if (comas != 4) return false;
+
   int idx[5];
   int found = 0;
-  int start = 0;
-
-  for (int i = 0; i < (int)data.length() && found < 4; i++) {
-    if (data[i] == ',') {
-      idx[found++] = i;
-    }
+  for (int i = 0; i < (int)linea.length() && found < 4; i++) {
+    if (linea[i] == ',') idx[found++] = i;
   }
   if (found != 4) return false;
 
-  idx[4] = data.length();
-  redWifi = data.substring(0, idx[0]);
-  claveWifi = data.substring(idx[0] + 1, idx[1]);
-  String usuario = data.substring(idx[1] + 1, idx[2]);
-  String claveApp = data.substring(idx[2] + 1, idx[3]);
-  String numStr = data.substring(idx[3] + 1, idx[4]);
+  idx[4] = linea.length();
+  redWifi = linea.substring(0, idx[0]);
+  claveWifi = linea.substring(idx[0] + 1, idx[1]);
+  String usuario = linea.substring(idx[1] + 1, idx[2]);
+  String claveApp = linea.substring(idx[2] + 1, idx[3]);
+  String numStr = linea.substring(idx[3] + 1, idx[4]);
 
   redWifi.trim();
   claveWifi.trim();
@@ -517,16 +660,20 @@ bool procesarLineaConfiguracion(const String &data) {
   linea.trim();
   if (linea.length() == 0) return false;
 
-  Serial.println("Config recibida (oculta claves)");
+  Serial.println(">>> Recibiendo linea de config (portal / USB / BT)...");
 
   if (!parsearConfiguracionTarjeta(linea)) {
-    Serial.println("Formato: RED,CLAVE_WIFI,USUARIO,CLAVE_APP,numeroTanque");
-    Serial.println("Ejemplo: TITO,wifiPass,GERARD,31910951,1");
+    Serial.println("ERROR formato. Opciones:");
+    Serial.println("  RED,CLAVE_WIFI,TANQUE");
+    Serial.println("  RED,CLAVE_WIFI,USUARIO,CLAVE_APP,TANQUE");
+    Serial.println("  Ejemplo: TITO,wifiPass,1");
     return false;
   }
 
-  Serial.printf("Parsed -> USUARIO=%s RED=%s TANQUE=%d (%s)\n",
+  Serial.printf(">>> OK en RAM -> USUARIO=%s RED=%s TANQUE=%d (%s)\n",
                 usuarioFirebase.c_str(), redWifi.c_str(), numeroTanque, tanqueId.c_str());
+  Serial.println(">>> Siguiente: conectar WiFi → EEPROM solo si WiFi OK → nodos Firebase");
+  configRecibidaEnSesion = true;
   return true;
 }
 
@@ -551,6 +698,7 @@ bool revisarEntradaConfiguracion() {
   if (Serial.available()) {
     String data = leerLineaConfig(Serial);
     if (procesarLineaConfiguracion(data)) {
+      Serial.println(">>> Origen: Monitor Serie USB");
       conexionPendiente = true;
       return true;
     }
@@ -559,6 +707,7 @@ bool revisarEntradaConfiguracion() {
   if (SerialBT.available()) {
     String data = leerLineaConfig(SerialBT);
     if (procesarLineaConfiguracion(data)) {
+      Serial.println(">>> Origen: Bluetooth ESP32_BT");
       SerialBT.println("OK");
       conexionPendiente = true;
       return true;
@@ -591,67 +740,142 @@ void servicioModoConfiguracion() {
   }
 
   revisarEntradaConfiguracion();
+  actualizarLedsEstado();
 }
 
 bool tieneConfiguracionTanque() {
   return redWifi.length() > 0 && claveWifi.length() > 0 && numeroTanque >= 1;
 }
 
-bool completarArranque() {
+void inicializarRelojLocal() {
+  struct tm timeinfo = {};
+  timeinfo.tm_year = 126;
+  timeinfo.tm_mon = 0;
+  timeinfo.tm_mday = 1;
+  timeinfo.tm_hour = 12;
+  timeinfo.tm_min = 0;
+  timeinfo.tm_sec = 0;
+  mktime(&timeinfo);
+  Serial.println("Reloj: hora local ESP32 (NTP al conectar WiFi)");
+}
+
+void sistemaNoConfigurado() {
+  estadoSistema = AC_ESTADO_ERROR;
+  Serial.println();
+  Serial.println(">>> SISTEMA NO CONFIGURADO");
+  Serial.println(">>> Envía RED,CLAVE_WIFI,TANQUE por portal o Monitor Serie");
+  Serial.println(">>> Reiniciando...");
+  delay(4000);
+  ESP.restart();
+}
+
+bool nodoUsuarioExiste() {
+  String body;
+  int code = httpFirebaseGet(usuarioFirebase + ".json", body);
+  return code == 200 && body.length() > 0 && body != "null";
+}
+
+void crearPlantillaTanqueFirebase() {
+  Serial.println("Creando nodo tanque en Firebase: " + rutaTanqueBase);
+  escribirFirebase(rutaTanqueBase + "/numero", String(numeroTanque));
+  escribirFirebase(rutaTanqueBase + "/nombre", tanqueId);
+  escribirFirebase(rutaTanqueBase + "/enUso", "1");
+  escribirFirebase(rutaTanqueBase + "/estado", "normal");
+  escribirFirebase(rutaTanqueBase + "/conectado", "0");
+  escribirFirebaseFloat(rutaTanqueBase + "/oxigeno", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/tds", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/ph", 7);
+  escribirFirebaseFloat(rutaTanqueBase + "/temperatura", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/temperaturaExterna", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/flujo", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/humedad", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/nitritos", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/nitratos", 0);
+  escribirFirebaseFloat(rutaTanqueBase + "/amoniaco", 0);
+}
+
+void actualizarRegistroTarjeta() {
+  String regBase = rutaTanqueBase + "/registro";
+  escribirFirebase(regBase + "/red", redWifi);
+  escribirFirebase(regBase + "/claveWifi", claveWifi);
+  escribirFirebase(regBase + "/tanque", tanqueId);
+  escribirFirebase(regBase + "/numero", String(numeroTanque));
+  escribirFirebase(regBase + "/mac", macTarjeta());
+  escribirFirebase(regBase + "/actualizado", timestampHeartbeat());
+  Serial.println("Registro tarjeta actualizado (RED/clave/tanque)");
+}
+
+bool crearOActualizarNodosFirebase() {
+  if (!nodoUsuarioExiste()) {
+    Serial.println("Creando nodo USUARIO en Firebase: " + usuarioFirebase);
+    httpFirebasePut(
+        usuarioFirebase + ".json",
+        "{\"configurado\":\"1\",\"conectado\":\"0\"}");
+  } else {
+    Serial.println("Nodo USUARIO ya existe — no se duplica");
+  }
+
+  if (!nodoTanqueExiste()) {
+    crearPlantillaTanqueFirebase();
+  } else {
+    Serial.println("Tanque " + tanqueId + " ya existe — actualizando registro");
+  }
+
+  actualizarRegistroTarjeta();
+  escribirFirebase(rutaTanqueBase + "/conectado", "1");
+  escribirFirebase(rutaTanqueBase + "/ultimoHeartbeat", timestampHeartbeat());
+  escribirFirebase("/" + usuarioFirebase + "/conectado", "1");
+  escribirFirebase("/" + usuarioFirebase + "/ultimoHeartbeat", timestampHeartbeat());
+  escribirFirebase("/" + usuarioFirebase + "/configurado", "1");
+  return true;
+}
+
+bool finalizarConexionWifi(bool configNueva) {
   if (!tieneConfiguracionTanque()) return false;
 
   actualizarRutas();
 
-  wifiOk = conectarWiFi();
   if (!wifiOk) {
-    publicarDiagnostico("error_wifi", "No conecta al WiFi. Usa portal AquaControl-Setup o revisa RED/clave.");
-    Serial.println("WiFi fallo — abre portal " PORTAL_URL " desde iPhone.");
-    iniciarPortalConfiguracion();
+    Serial.println("Sin WiFi — no se guarda EEPROM ni Firebase");
     return false;
   }
 
-  publicarDiagnostico("wifi_ok", "WiFi OK. IP: " + WiFi.localIP().toString() + " — verificando " + usuarioFirebase + "...");
+  publicarDiagnostico(
+      "wifi_ok",
+      "WiFi OK " + WiFi.localIP().toString() + " — sincronizando Firebase...");
 
   if (requiereValidarClaveApp) {
     if (!validarClaveAppHttp(usuarioFirebase, claveAppPendiente)) {
-      publicarDiagnostico(
-        "error_usuario",
-        "Clave incorrecta o USUARIO no creado: " + usuarioFirebase +
-          ". Verifica /" + usuarioFirebase + "/clave en Firebase.");
+      publicarDiagnostico("error_usuario", "Clave app incorrecta");
       requiereValidarClaveApp = false;
       claveAppPendiente = "";
-      iniciarPortalConfiguracion();
       return false;
     }
     requiereValidarClaveApp = false;
     claveAppPendiente = "";
-    publicarDiagnostico(
-      "usuario_ok",
-      "USUARIO CONECTADO — " + usuarioFirebase + " verificado en Firebase.");
   }
-
-  detenerPortalConfiguracion();
-
-  guardarEnEEPROM();
 
   if (!iniciarFirebase()) {
-    publicarDiagnostico("error_auth", "Firebase no conecto. Revisa usuario Auth en secrets.h (no es la clave de la app).");
-    Serial.println("Firebase no disponible. Revisa secrets.h y reinicia.");
+    publicarDiagnostico("error_auth", "Firebase Auth falló — revisa secrets.h");
     return false;
   }
 
-  if (!vincularTarjetaANodo()) {
-    publicarDiagnostico("error_tanque", "Tanque " + tanqueId + " no existe. Crealo en la app (Configuracion).");
-    Serial.println("Crea el tanque en la app (Configuracion) y reinicia.");
+  if (!crearOActualizarNodosFirebase()) {
+    publicarDiagnostico("error_tanque", "No se pudieron crear/actualizar nodos");
     return false;
   }
 
-  publicarDiagnostico("online", "Tarjeta en linea. Escribiendo sensores y heartbeat.");
+  guardarEnEEPROM();
+  if (configNueva) {
+    Serial.println("EEPROM guardada tras conexión WiFi exitosa");
+  }
 
+  publicarDiagnostico("online", "Tarjeta en línea — nodos Firebase listos");
   publicarHistorico();
   publicarHeartbeat();
   ultimoHeartbeat = millis();
   ultimoHistorico = millis();
+  ultimoEquipos = 0;
 
   if (btConfigIniciado) {
     SerialBT.end();
@@ -659,10 +883,53 @@ bool completarArranque() {
   }
 
   detenerPortalConfiguracion();
-
-  sistemaListo = true;
-  Serial.println("Operacion normal iniciada.");
+  if (!salidasAc.pcfOk()) {
+    iniciarSalidasAc();
+  }
+  firebaseOk = true;
+  datosSensoresActivos = true;
+  actualizarLedsEstado();
   return true;
+}
+
+bool esperarConfiguracionPortal(unsigned long tiempoMs) {
+  estadoSistema = AC_ESTADO_ESPERA_CONFIG;
+  Serial.printf("Portal %s — espera %lu s (RED,CLAVE,TANQUE)\n",
+                AC_PORTAL_IP, tiempoMs / 1000UL);
+
+  unsigned long inicio = millis();
+  configRecibidaEnSesion = false;
+  conexionPendiente = false;
+  iniciarPortalConfiguracion();
+
+  while (millis() - inicio < tiempoMs) {
+    servicioPortalClientes();
+    actualizarLedsEstado();
+
+    if (Serial.available()) {
+      String data = leerLineaConfig(Serial);
+      if (procesarLineaConfiguracion(data)) {
+        Serial.println(">>> Origen: Monitor Serie USB");
+        break;
+      }
+    }
+
+    if (configRecibidaEnSesion || conexionPendiente) break;
+    delay(20);
+  }
+
+  detenerPortalConfiguracion();
+  return configRecibidaEnSesion || conexionPendiente || tieneConfiguracionTanque();
+}
+
+bool completarArranque() {
+  if (!tieneConfiguracionTanque()) return false;
+  wifiOk = (WiFi.status() == WL_CONNECTED);
+  if (!wifiOk) wifiOk = conectarWiFi();
+  if (!wifiOk) return false;
+  bool ok = finalizarConexionWifi(configRecibidaEnSesion);
+  if (ok) sistemaListo = true;
+  return ok;
 }
 
 // ==================== WiFi / Firebase ====================
@@ -726,6 +993,29 @@ String claveIntervalo10Min() {
   char clave[13];
   sprintf(clave, "%s%02d", buf, minuto);
   return String(clave);
+}
+
+String claveIntervalo5Min() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) {
+    unsigned long bloque = (millis() / AC_HISTORICO_5MIN_MS) % 1000000UL;
+    char buf[16];
+    sprintf(buf, "000000%06lu", bloque);
+    return String(buf);
+  }
+
+  int minuto = (timeinfo.tm_min / 5) * 5;
+  char buf[13];
+  strftime(buf, sizeof(buf), "%Y%m%d%H", &timeinfo);
+  char clave[13];
+  sprintf(clave, "%s%02d", buf, minuto);
+  return String(clave);
+}
+
+void guardarHistoricoSensor5Min(const String &sensor, float valor) {
+  String clave = claveIntervalo5Min();
+  String path = rutaTanqueBase + "/historico/" + sensor + "/" + clave;
+  escribirFirebaseFloat(path, valor);
 }
 
 void guardarHistoricoSensor(const String &sensor, float valor) {
@@ -906,38 +1196,150 @@ bool vincularTarjetaANodo() {
   return true;
 }
 
-// ==================== SENSORES (placeholder) ====================
+// ==================== SALIDAS AC (PCF8574 + GPIO) ====================
+bool equipoDebeEncender(const String &estadoRaw) {
+  String estado = estadoRaw;
+  estado.trim();
+  estado.toLowerCase();
+  return estado == "encendido" || estado == "activa" || estado == "on" ||
+         estado == "1" || estado == "true";
+}
+
+void aplicarEquiposDesdeFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+
+  struct ParEquipo {
+    const char *nombre;
+  };
+
+  const ParEquipo equipos[] = {
+      {"recirculador"},
+      {"nanoburbujas"},
+      {"alimentador"},
+      {"iluminacion"},
+      {"disponible"},
+      {"calentador"},
+      {"correctorPh"},
+      {"reserva"},
+  };
+
+  for (size_t i = 0; i < sizeof(equipos) / sizeof(equipos[0]); i++) {
+    const char *nombre = equipos[i].nombre;
+    String path = rutaTanqueBase + "/equipos/" + nombre;
+    if (Firebase.RTDB.getString(&fbdo, path.c_str())) {
+      salidasAc.aplicarEquipo(nombre, equipoDebeEncender(fbdo.stringData()));
+    }
+  }
+}
+
+void iniciarSalidasAc() {
+  salidasAc.begin();
+  salidasAc.apagarTodas();
+  salidasAc.apagarSalidasPcf();
+  delay(50);
+  salidasAc.apagarSalidasPcf();
+  actualizarLedsEstado();
+  if (!salidasAc.pcfOk()) {
+    Serial.println(
+        "AVISO: PCF8574 no responde. Comprueba: SDA=21 SCL=22, VCC=3.3V, "
+        "A0/A1/A2 a GND (0x20) o chip A (0x38), pull-ups ~4.7k a 3.3V.");
+  } else {
+    Serial.println("LEDs: P5=WiFi | P6=datos | P7=espera config | Salidas AC OFF");
+  }
+}
+
+/**
+ * Indicadores PCF8574 (salidas AC siempre OFF salvo equipos Firebase en operación):
+ *   P5 ON → WiFi del campo conectado
+ *   P7 ON → esperando RED/clave/tanque (portal o sin Firebase)
+ *   P6 ON → enviando datos (Firebase + sensores OK)
+ */
+void actualizarLedsEstado() {
+  if (!salidasAc.pcfOk()) return;
+
+  bool wifiOn = (WiFi.status() == WL_CONNECTED) && wifiOk && !portalActivo;
+  bool esperaOn = portalActivo ||
+                  estadoSistema == AC_ESTADO_ESPERA_CONFIG ||
+                  !tieneConfiguracionTanque() ||
+                  (wifiOk && !firebaseOk);
+  bool datosOn =
+      wifiOn && firebaseOk && sistemaListo && datosSensoresActivos;
+
+  if (datosOn) esperaOn = false;
+
+  salidasAc.actualizarLedsIndicadores(wifiOn, datosOn, esperaOn);
+
+  // P1-P3 siempre OFF (MOC); solo LEDs indican estado
+  salidasAc.apagarSalidasPcf();
+}
+
+/**
+ * Ciclo de prueba: 8 salidas AC ON 5 s / OFF 5 s.
+ * LEDs: solo si MODO_PRUEBA_LED_PIN=5|6|7 o MODO_PRUEBA_INCLUIR_LEDS=1.
+ */
+void rutinaPruebaLedsSalidas() {
+  Serial.println("----------");
+  Serial.println("[PRUEBA] ON 5 s — PCF P1/P2/P3/P5/P6/P7 + GPIO");
+  salidasAc.encenderTodas();
+  delay(PRUEBA_SALIDAS_MS_ON);
+
+  Serial.println("[PRUEBA] OFF 5 s — deben apagarse todos los LEDs PCF");
+  salidasAc.apagarTodas();
+  delay(PRUEBA_SALIDAS_MS_OFF);
+}
+
+/** Procedimiento de modo prueba: ejecuta un ciclo (el loop lo repite). */
+void procedimientoModoPrueba() {
+  rutinaPruebaLedsSalidas();
+}
+
+// ==================== SENSORES (DHT21 GPIO05, DS18B20 GPIO04; resto pendiente) ====================
 float leerTemperatura() {
-  // TODO: reemplazar con sensor real (DS18B20, etc.)
-  return 20.0 + (numeroTanque * 0.5);
+  float t = SensorDs18b20::temperaturaAgua();
+  if (SensorDs18b20::valorValido(t)) return t;
+  return NAN;
 }
 
 float leerOxigeno() {
+  // TODO: ADC PIN_ADC_O2 (GPIO33)
   return 8.5;
 }
 
 float leerPh() {
+  // TODO: ADC PIN_ADC_PH (GPIO32)
   return 7.0;
 }
 
 float leerTds() {
-  // TODO: sensor TDS
+  // TODO: ADC PIN_ADC_TDS (GPIO35)
   return 450.0;
 }
 
+float leerLuminosidad() {
+  // TODO: ADC PIN_ADC_LUMINOSIDAD (GPIO34)
+  return 0.0;
+}
+
+float leerHumedadSuelo() {
+  // TODO: ADC PIN_ADC_HUMEDAD_SUELO (GPIO39)
+  return 0.0;
+}
+
 float leerTemperaturaExterna() {
-  // TODO: sensor ambiente (DHT, etc.)
-  return 26.0;
+  float t = SensorDht21::temperaturaExterna();
+  if (SensorDht21::valorValidoTemp(t)) return t;
+  return NAN;
 }
 
 float leerFlujo() {
-  // TODO: caudalímetro
+  // TODO: YF-402 en PIN_FLUJO (GPIO36) — Vi 3.3 V; pin solo entrada (pull-up externo)
   return 12.5;
 }
 
 float leerHumedad() {
-  // TODO: sensor humedad
-  return 68.0;
+  float h = SensorDht21::humedadAmbiente();
+  if (SensorDht21::valorValidoHum(h)) return h;
+  return NAN;
 }
 
 void publicarHistorico() {
@@ -947,26 +1349,38 @@ void publicarHistorico() {
   float o2 = leerOxigeno();
   float ph = leerPh();
   float tds = leerTds();
+  float luminosidad = leerLuminosidad();
+  float humedadSuelo = leerHumedadSuelo();
   float tempExt = leerTemperaturaExterna();
   float flujo = leerFlujo();
   float humedad = leerHumedad();
 
-  // Un solo punto cada 10 min (misma clave sobrescribe si coincide el intervalo)
-  guardarHistoricoSensor("temperatura", temp);
-  guardarHistoricoSensor("oxigeno", o2);
-
-  // Valores actuales — la ESP32 alimenta Firebase
-  escribirFirebaseFloat(rutaTanqueBase + "/temperatura", temp);
+  if (SensorDs18b20::valorValido(temp)) {
+    escribirFirebaseFloat(rutaTanqueBase + "/temperatura", temp);
+  }
   escribirFirebaseFloat(rutaTanqueBase + "/oxigeno", o2);
+  guardarHistoricoSensor("oxigeno", o2);
   escribirFirebaseFloat(rutaTanqueBase + "/ph", ph);
   escribirFirebaseFloat(rutaTanqueBase + "/tds", tds);
-  escribirFirebaseFloat(rutaTanqueBase + "/temperaturaExterna", tempExt);
+  escribirFirebaseFloat(rutaTanqueBase + "/luminosidad", luminosidad);
+  escribirFirebaseFloat(rutaTanqueBase + "/humedadSuelo", humedadSuelo);
+  if (SensorDht21::valorValidoTemp(tempExt)) {
+    escribirFirebaseFloat(rutaTanqueBase + "/temperaturaExterna", tempExt);
+  }
   escribirFirebaseFloat(rutaTanqueBase + "/flujo", flujo);
-  escribirFirebaseFloat(rutaTanqueBase + "/humedad", humedad);
+  if (SensorDht21::valorValidoHum(humedad)) {
+    escribirFirebaseFloat(rutaTanqueBase + "/humedad", humedad);
+  }
 
   Serial.printf(
-    "Lectura 10 min → T=%.1f O2=%.1f pH=%.1f TDS=%.0f Text=%.1f Flujo=%.1f Hum=%.0f clave %s\n",
-    temp, o2, ph, tds, tempExt, flujo, humedad, claveIntervalo10Min().c_str());
+    "Histórico 10 min → T=%.1f O2=%.1f pH=%.1f TDS=%.0f Lux=%.0f Suelo=%.0f "
+    "Text=%.1f Flujo=%.1f Hum=%.0f clave %s\n",
+    SensorDs18b20::valorValido(temp) ? temp : 0.0f,
+    o2, ph, tds, luminosidad, humedadSuelo,
+    SensorDht21::valorValidoTemp(tempExt) ? tempExt : 0.0f,
+    flujo,
+    SensorDht21::valorValidoHum(humedad) ? humedad : 0.0f,
+    claveIntervalo10Min().c_str());
 }
 
 void monitorearWiFi() {
@@ -974,7 +1388,9 @@ void monitorearWiFi() {
     if (wifiOk) {
       wifiOk = false;
       firebaseOk = false;
+      datosSensoresActivos = false;
       marcarDesconectadoFirebase();
+      actualizarLedsEstado();
     }
     Serial.println("WiFi perdido — reconectando...");
     if (conectarWiFi()) {
@@ -993,12 +1409,24 @@ void setup() {
   delay(500);
   Serial.println("\n=== AquaControl ESP32 ===");
 
+  SensorDht21::iniciar();
+  SensorDs18b20::iniciar();
+
+#if MODO_PRUEBA_SALIDAS
+  Serial.println(">>> MODO_PRUEBA_SALIDAS=1 — ciclo ON/OFF 5 s (pon 0 para modo normal)");
+  Serial.println(">>> AVISO: salidas AC se energizan; desconecta cargas si no las quieres.");
+  iniciarSalidasAc();
+  return;
+#endif
+
   if (strlen(USER_PASSWORD) == 0 || strcmp(USER_PASSWORD, "PON_AQUI_LA_CONTRASEÑA_DEL_RESET") == 0) {
     Serial.println(">>> ERROR: USER_PASSWORD vacio en secrets.h");
     Serial.println(">>> Pon la contraseña de Firebase Authentication (email/password).");
   }
 
   EEPROM.begin(EEPROM_SIZE);
+  inicializarRelojLocal();
+  iniciarSalidasAc();
 
 #if BORRAR_EEPROM_AL_INICIAR
   limpiarEEPROM();
@@ -1007,32 +1435,158 @@ void setup() {
   cargarDesdeEEPROM();
 #endif
 
-  if (eepromValida() && tieneConfiguracionTanque()) {
-    Serial.println("Configuracion en EEPROM encontrada.");
-    Serial.printf("RED=%s USUARIO=%s TANQUE=%d\n", redWifi.c_str(), usuarioFirebase.c_str(), numeroTanque);
+  if (!eepromValida() || usuarioFirebase.length() == 0) {
+    usuarioFirebase = String(USUARIO_FIREBASE);
+    usuarioFirebase.trim();
+    usuarioFirebase.toUpperCase();
+  }
+
+  bool eepromOk = eepromValida() && tieneConfiguracionTanque();
+
+  if (eepromOk) {
+    Serial.println("=== EEPROM: RED/clave/tanque — intentando WiFi ===");
+    Serial.printf("RED=%s USUARIO=%s TANQUE=%d\n",
+                  redWifi.c_str(), usuarioFirebase.c_str(), numeroTanque);
     actualizarRutas();
-    completarArranque();
+    wifiOk = conectarWiFi();
+    if (wifiOk && finalizarConexionWifi(false)) {
+      sistemaListo = true;
+    } else {
+      Serial.println("WiFi no disponible — modo monitor (reintento automático)");
+      sistemaListo = true;
+      estadoSistema = AC_ESTADO_OPERANDO;
+    }
   } else {
-    Serial.println("Sin configuracion — portal iPhone o Monitor Serie.");
-    ultimoAvisoConfig = 0;
+    Serial.println("=== Sin EEPROM — portal 2 minutos ===");
+    bool recibido = esperarConfiguracionPortal(AC_PORTAL_WAIT_MS);
+
+    if (recibido && tieneConfiguracionTanque()) {
+      wifiOk = conectarWiFi();
+      if (wifiOk && finalizarConexionWifi(true)) {
+        sistemaListo = true;
+      } else {
+        Serial.println("Config en RAM — monitor WiFi hasta conectar");
+        sistemaListo = true;
+        estadoSistema = AC_ESTADO_OPERANDO;
+      }
+    } else if (eepromValida() && tieneConfiguracionTanque()) {
+      cargarDesdeEEPROM();
+      actualizarRutas();
+      sistemaListo = true;
+      estadoSistema = AC_ESTADO_OPERANDO;
+    } else {
+      sistemaNoConfigurado();
+    }
+  }
+
+  if (!sistemaListo) {
+    sistemaNoConfigurado();
+  }
+
+  estadoSistema = AC_ESTADO_OPERANDO;
+  Serial.println(wifiOk ? "Arranque: WiFi conectado" : "Arranque: esperando WiFi");
+
+  // Primera lectura de sensores (visible en Monitor Serie)
+  delay(500);
+  SensorDht21::procedimientoLeer();
+  SensorDs18b20::procedimientoLeer();
+  actualizarLedsEstado();
+}
+
+void servicioSensores() {
+  unsigned long ahora = millis();
+
+  if (ahora - ultimoDht21 >= AC_DHT21_MS) {
+    ultimoDht21 = ahora;
+    if (Firebase.ready() && rutaTanqueBase.length() > 0) {
+      SensorDht21::procedimientoPublicar();
+      datosSensoresActivos = true;
+    } else {
+      SensorDht21::procedimientoLeer();
+    }
+  }
+
+  if (ahora - ultimoDs18b20 >= AC_DS18B20_MS) {
+    ultimoDs18b20 = ahora;
+    if (Firebase.ready() && rutaTanqueBase.length() > 0) {
+      SensorDs18b20::procedimientoPublicar();
+      datosSensoresActivos = true;
+    } else {
+      SensorDs18b20::procedimientoLeer();
+    }
+  }
+
+  // Gráficas 24 h: un punto cada 5 min (288 puntos/día)
+  if (ahora - ultimoHistorico5Min >= AC_HISTORICO_5MIN_MS) {
+    ultimoHistorico5Min = ahora;
+    if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+
+    SensorDht21::procedimientoLeer();
+    SensorDs18b20::procedimientoLeer();
+
+    float tempAgua = SensorDs18b20::temperaturaAgua();
+    float tempExt = SensorDht21::temperaturaExterna();
+    float humedad = SensorDht21::humedadAmbiente();
+    String clave = claveIntervalo5Min();
+
+    if (SensorDs18b20::valorValido(tempAgua)) {
+      escribirFirebaseFloat(rutaTanqueBase + "/temperatura", tempAgua);
+      guardarHistoricoSensor5Min("temperatura", tempAgua);
+    }
+    if (SensorDht21::valorValidoTemp(tempExt)) {
+      escribirFirebaseFloat(rutaTanqueBase + "/temperaturaExterna", tempExt);
+      guardarHistoricoSensor5Min("temperaturaExterna", tempExt);
+    }
+    if (SensorDht21::valorValidoHum(humedad)) {
+      escribirFirebaseFloat(rutaTanqueBase + "/humedad", humedad);
+      guardarHistoricoSensor5Min("humedad", humedad);
+    }
+
+    Serial.printf(
+      "[Histórico 5 min %s] T_agua=%.2f Text=%.1f Hum=%.0f\n",
+      clave.c_str(),
+      SensorDs18b20::valorValido(tempAgua) ? tempAgua : 0.0f,
+      SensorDht21::valorValidoTemp(tempExt) ? tempExt : 0.0f,
+      SensorDht21::valorValidoHum(humedad) ? humedad : 0.0f);
+    datosSensoresActivos = true;
+    actualizarLedsEstado();
   }
 }
 
 void loop() {
+#if MODO_PRUEBA_SALIDAS
+  procedimientoModoPrueba();
+  return;
+#endif
+
   if (!sistemaListo) {
-    if (portalActivo || !tieneConfiguracionTanque()) {
-      servicioModoConfiguracion();
-    } else if (millis() - ultimoReintentoArranque > 60000) {
-      ultimoReintentoArranque = millis();
-      if (!completarArranque()) {
-        Serial.println(">>> Reintento completo en 60 s");
-      }
-    }
-    delay(50);
+    delay(100);
     return;
   }
 
   monitorearWiFi();
+  servicioSensores();
+
+  unsigned long ahoraLeds = millis();
+  if (ahoraLeds - ultimoLeds >= 2000UL) {
+    ultimoLeds = ahoraLeds;
+    actualizarLedsEstado();
+  }
+
+  if (!wifiOk) {
+    if (millis() - ultimoWifiRetry > AC_WIFI_RETRY_MS) {
+      ultimoWifiRetry = millis();
+      Serial.println("Reintentando WiFi...");
+      if (conectarWiFi()) {
+        wifiOk = true;
+        if (!firebaseOk) {
+          finalizarConexionWifi(!eepromValida());
+        }
+      }
+    }
+    delay(200);
+    if (!wifiOk) return;
+  }
 
   unsigned long ahora = millis();
 
@@ -1044,6 +1598,12 @@ void loop() {
   if (ahora - ultimoHistorico >= HISTORICO_INTERVAL_MS) {
     ultimoHistorico = ahora;
     publicarHistorico();
+  }
+
+  if (ahora - ultimoEquipos >= EQUIPOS_INTERVAL_MS) {
+    ultimoEquipos = ahora;
+    aplicarEquiposDesdeFirebase();
+    salidasAc.apagarSalidasPcf();
   }
 
   delay(200);
