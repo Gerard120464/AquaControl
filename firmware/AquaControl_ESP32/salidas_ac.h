@@ -133,24 +133,15 @@ class SalidasAc {
     escribirLedPin(PCF8574_LED_ESPERA, esperaOn);
   }
 
-  /** Apaga P1-P3 en un solo byte I2C (conserva LEDs P5-P7). */
+  /** Apaga P1-P3 con el mismo byte que la prueba ON/OFF (preserva LEDs). */
   void apagarSalidasPcf() {
-    uint8_t b = pcf_.estadoActual();
-    b &= (uint8_t)~PCF8574_MASCARA_AC;
-#if PCF_AC_ACTIVO_LOW
-    b |= PCF8574_MASCARA_AC;
-#endif
+    const uint8_t actual = pcf_.estadoActual();
+    uint8_t b = bytePcfTodo_(false);
+    b = (uint8_t)((b & ~PCF8574_MASCARA_LEDS) | (actual & PCF8574_MASCARA_LEDS));
     if (pcf_.escribirByte(b)) {
       estado_[AC_ALIMENTADOR] = false;
       estado_[AC_ILUMINACION] = false;
       estado_[AC_DISPONIBLE] = false;
-      static bool logOnce = false;
-      if (!logOnce) {
-        logOnce = true;
-        Serial.printf(
-            "PCF P1-P3 OFF → byte 0x%02X (AC activo_%s)\n",
-            b, PCF_AC_ACTIVO_LOW ? "LOW" : "HIGH");
-      }
     }
   }
 

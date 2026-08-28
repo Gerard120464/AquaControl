@@ -1235,9 +1235,7 @@ void aplicarEquiposDesdeFirebase() {
 void iniciarSalidasAc() {
   salidasAc.begin();
   salidasAc.apagarTodas();
-  salidasAc.apagarSalidasPcf();
   delay(50);
-  salidasAc.apagarSalidasPcf();
   actualizarLedsEstado();
   if (!salidasAc.pcfOk()) {
     Serial.println(
@@ -1267,10 +1265,8 @@ void actualizarLedsEstado() {
 
   if (datosOn) esperaOn = false;
 
-  salidasAc.actualizarLedsIndicadores(wifiOn, datosOn, esperaOn);
-
-  // P1-P3 siempre OFF (MOC); solo LEDs indican estado
   salidasAc.apagarSalidasPcf();
+  salidasAc.actualizarLedsIndicadores(wifiOn, datosOn, esperaOn);
 }
 
 /**

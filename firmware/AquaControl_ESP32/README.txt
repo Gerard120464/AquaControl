@@ -66,5 +66,5 @@ LEDS PCF8574 (P5-P7)
 P5 ON = WiFi del campo conectado
 P7 ON = esperando configuración (portal AquaControl-Setup)
 P6 ON = enviando datos a Firebase (sensores activos)
-Salidas AC P1-P3: OFF con PCF_AC_ACTIVO_LOW=0 en esta placa (MOC activo HIGH).
-Si siguen ON, probar PCF_AC_ACTIVO_LOW=1 en pines_aquacontrol.h.
+Salidas P1-P3 OFF en operación: mismo byte que prueba ON/OFF (apagarTodas).
+Polaridad AC: PCF_AC_ACTIVO_LOW=1 (confirmada en prueba).
