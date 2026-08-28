@@ -47,13 +47,13 @@
 #define PCF8574_MASCARA_6_SALIDAS (PCF8574_MASCARA_AC | PCF8574_MASCARA_LEDS)
 
 /**
- * Polaridad:
- *   P1/P2/P3 (MOC) → casi siempre activo LOW (PCF_AC_ACTIVO_LOW=1)
- *   P5/P6/P7 (LEDs) → si no apagan con el ciclo, pon PCF_LED_ACTIVO_HIGH=1
- *     (ánodo al pin PCF, cátodo a GND vía R)
+ * Polaridad en ESTA placa (probada):
+ *   P1/P2/P3 (MOC) → activo HIGH: OFF=0, ON=1  → PCF_AC_ACTIVO_LOW=0
+ *   P5/P6/P7 (LEDs) → activo HIGH: OFF=0, ON=1 → PCF_LED_ACTIVO_HIGH=1
+ * Si P1-P3 quedan ON con 0, prueba PCF_AC_ACTIVO_LOW=1.
  */
 #ifndef PCF_AC_ACTIVO_LOW
-#define PCF_AC_ACTIVO_LOW 1
+#define PCF_AC_ACTIVO_LOW 0
 #endif
 #ifndef PCF_LED_ACTIVO_HIGH
 #define PCF_LED_ACTIVO_HIGH 1
