@@ -6,13 +6,6 @@ import {
 } from "../services/historicoFirebase";
 import type { PuntoHistorico } from "../utils/historicoSensores";
 
-function elegirMejorHistorico(
-  actual: PuntoHistorico[],
-  nuevo: PuntoHistorico[],
-): PuntoHistorico[] {
-  return nuevo.length >= actual.length ? nuevo : actual;
-}
-
 /** Lecturas desde Firebase historico/{sensor}/ (SDK + respaldo HTTP). */
 export function useHistoricoSensor(
   usuario: string | null,
@@ -28,28 +21,36 @@ export function useHistoricoSensor(
     }
 
     const usuarioNorm = usuario.trim().toUpperCase();
+    const tanqueActual = tanqueId.trim();
+    let activo = true;
+
+    setDatos([]);
 
     const actualizar = (puntos: PuntoHistorico[]) => {
-      setDatos((prev) => elegirMejorHistorico(prev, puntos));
+      if (!activo) return;
+      setDatos(puntos);
     };
 
     const cancelar = suscribirHistoricoSensor(
       usuarioNorm,
-      tanqueId,
+      tanqueActual,
       sensor,
       actualizar,
     );
 
     const cargarHttp = () => {
-      void cargarHistoricoSensorHttp(usuarioNorm, tanqueId, sensor).then(
-        actualizar,
+      void cargarHistoricoSensorHttp(usuarioNorm, tanqueActual, sensor).then(
+        (puntos) => {
+          if (activo) actualizar(puntos);
+        },
       );
     };
 
     cargarHttp();
-    const intervalo = window.setInterval(cargarHttp, 60_000);
+    const intervalo = window.setInterval(cargarHttp, 10_000);
 
     return () => {
+      activo = false;
       cancelar?.();
       window.clearInterval(intervalo);
     };

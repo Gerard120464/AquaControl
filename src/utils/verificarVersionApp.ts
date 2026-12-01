@@ -15,6 +15,9 @@ export async function verificarVersionDesplegada(): Promise<void> {
 
     const html = await res.text();
     const match = html.match(/\/assets\/(index-[\w-]+\.js)/);
+    const versionRemota =
+      html.match(/name="aquacontrol-version"\s+content="([^"]+)"/)?.[1] ??
+      null;
     if (!match) return;
 
     const assetRemoto = match[1];
@@ -25,6 +28,7 @@ export async function verificarVersionDesplegada(): Promise<void> {
     localStorage.setItem(CLAVE_VERSION, APP_VERSION);
 
     if (
+      (versionRemota && versionRemota !== APP_VERSION) ||
       (assetLocal && assetLocal !== assetRemoto) ||
       (versionLocal && versionLocal !== APP_VERSION)
     ) {

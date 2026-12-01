@@ -1,15 +1,25 @@
 Variables que lee el esp32
 
-oxigeno (análogo) GPIO33
-DST / TDS (análogo) GPIO35
-Luminosidad (análogo) GPIO34
-PH (análogo) GPIO32
-humedad suelo (análogo) GPIO39
+oxigeno (análogo) 	GPIO33
+DST (análogo) 		GPIO35
+Luminosidad (análogo) 	GPIO34
+PH (análogo) 		GPIO32
+ROP (análogo) 		GPIO39
 
-flujo (digital) YF-402 Vi 3.3V GPIO36
-temperatura agua (digital) DS18B20 GPIO04
-temperatura externa (digital) DHT21 GPIO05
-humedad (digital) DHT21 GPIO05
+flujo (digital) YF-402 Vi 3.3V 		GPIO36
+temperatura agua (digital) DS18B20 	GPIO04
+
+temperatura externa (digital) DHT21	GPIO05
+humedad (digital) DHT21 		GPIO05
+
+Fuente de lectura (cada variable):
+  - DIRECTO: pin local de la asignación arriba
+  - RS485: trama por MAX485 (RX16 TX17 DE15, J1 A/B)
+  - AUTO (por defecto): si hay valor fresco en RS-485, usa el puerto;
+    si no, lee el GPIO local
+
+Trama RS-485 ejemplo (9600 8N1):
+  AC,oxigeno:8.5,ph:7.2,dst:450,rop:200,luminosidad:100,flujo:12.5,temperatura:22.1,temperaturaExterna:26,humedad:68
 
 Variables que el usuario alimenta
 
@@ -24,8 +34,21 @@ calentador           GPIO13
 bomba nano burbujas  GPIO14
 corrector PH         GPIO18
 bomba recirculación  GPIO19
-reserva              GPIO23
+humidificador        GPIO23
 
 alimentador          PCF P1
 iluminación          PCF P2
-disponible           PCF P3
+ORP                  PCF P3
+
+WF                   PCF P10
+salida activa                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         PCF P11
+bluetooth            PCF P12
+
+
+60158852004 servicio al cliente movistar3
+
+desarrollar un control para la humedad pid con salida on off, variaremos el tiempo de disparo no el angulo de disparo del triac, el sensor de humedad es el GIOP05, y la salida para el humedificador es la GPIO023
+
+
+
+

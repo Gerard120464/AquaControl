@@ -1,0 +1,76 @@
+.especie-tanque {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.especie-tanque h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1rem;
+}
+
+.especie-tanque p {
+  margin: 0 0 0.75rem;
+  color: #9eb0cc;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.especie-tanque__lista {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.65rem;
+}
+
+.especie-tanque__item {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 0.5rem 0.75rem;
+  align-items: center;
+}
+
+.especie-tanque__id {
+  font-weight: 600;
+  min-width: 3.5rem;
+}
+
+.especie-tanque__select {
+  min-width: 0;
+  padding: 0.45rem 0.55rem;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(0, 0, 0, 0.25);
+  color: inherit;
+}
+
+.especie-tanque__btn {
+  padding: 0.45rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid rgba(100, 180, 255, 0.35);
+  background: rgba(40, 100, 180, 0.25);
+  color: inherit;
+  cursor: pointer;
+}
+
+.especie-tanque__btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.especie-tanque__mensaje {
+  grid-column: 2 / -1;
+  font-size: 0.82rem;
+  color: #7dcea0;
+}
+
+@media (max-width: 640px) {
+  .especie-tanque__item {
+    grid-template-columns: 1fr;
+  }
+
+  .especie-tanque__mensaje {
+    grid-column: 1;
+  }
+}

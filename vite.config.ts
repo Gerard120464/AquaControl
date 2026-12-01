@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { puenteEsp32WifiPlugin } from "./vite.puenteEsp32";
+import { puenteEsp32WifiPlugin } from "./vite.puenteEsp32.ts";
 
 // https://vite.dev/config/
 export default defineConfig({

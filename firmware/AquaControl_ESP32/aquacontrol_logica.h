@@ -22,10 +22,16 @@
 #define AC_HEARTBEAT_MS       30000UL
 #define AC_HISTORICO_MS       600000UL
 #define AC_EQUIPOS_MS         5000UL
-/** Intervalo entre lecturas DHT21 (temp. ext. + humedad) — mín. 2 s entre lecturas reales */
-#define AC_DHT21_MS           15000UL
+/** Intervalo entre lecturas DHT21 (temp. ext. + humedad) — mín. 2,5 s entre lecturas reales */
+#define AC_DHT21_MS            5000UL
 /** Intervalo entre lecturas DS18B20 (temp. agua) — valor actual en Firebase */
-#define AC_DS18B20_MS         10000UL
+#define AC_DS18B20_MS          5000UL
+/** Intervalo entre lecturas O₂ (nanoburbujas ON/OFF) */
+#define AC_O2_MS               5000UL
+/** Intervalo entre lecturas DST / pH / ROP → Firebase raíz del tanque */
+#define AC_TDS_PH_MS           5000UL
+/** Intervalo entre lecturas ROP (mismo ciclo que TDS/pH en servicioSensores) */
+#define AC_ROP_MS              5000UL
 /** Histórico para gráficas 24 h (temp. agua, temp. ext., humedad) */
 #define AC_HISTORICO_5MIN_MS    300000UL
 

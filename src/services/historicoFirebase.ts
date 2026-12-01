@@ -7,7 +7,9 @@ export type SensorHistorico =
   | "temperatura"
   | "temperaturaExterna"
   | "humedad"
-  | "oxigeno";
+  | "oxigeno"
+  | "tds"
+  | "ph";
 
 const VENTANA_HISTORICO_MS = 24 * 60 * 60 * 1000;
 const MAX_PUNTOS_GRAFICA = 288;

@@ -11,9 +11,9 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include "pines_aquacontrol.h"
+#include "firebase_escritura.h"
 
 extern String rutaTanqueBase;
-extern bool escribirFirebaseFloat(const String &path, float valor);
 
 namespace SensorDs18b20 {
 
@@ -98,7 +98,7 @@ inline void procedimientoPublicar() {
   }
 
   float tempAgua = ultimaTempAgua();
-  if (escribirFirebaseFloat(rutaTanqueBase + "/temperatura", tempAgua)) {
+  if (escribirSensorFirebaseFloat(rutaTanqueBase + "/temperatura", tempAgua)) {
     Serial.printf("[DS18B20] Firebase OK → T agua=%.2f°C\n", tempAgua);
   } else {
     Serial.println("[DS18B20] Firebase NO escribió (¿WiFi/Firebase listos?)");

@@ -32,8 +32,8 @@ export function calcularLayoutTanques(
     return { ancho, alto, radio: 50, posiciones: [] };
   }
 
-  const espacioTitulo = compacto ? 18 : 36;
-  const margen = compacto ? 12 : 24;
+  const espacioTitulo = compacto ? 14 : 28;
+  const margen = compacto ? 10 : 18;
   const anchoUtil = ancho - margen * 2;
   const altoUtil = alto - margen - espacioTitulo;
 
@@ -42,11 +42,11 @@ export function calcularLayoutTanques(
   const celdaAncho = anchoUtil / columnas;
   const celdaAlto = altoUtil / filas;
 
-  const espacioExtraVertical = compacto ? 28 : 42;
-  const maxRadioAncho = celdaAncho / 2 - (compacto ? 4 : 10);
-  const maxRadioAlto = (celdaAlto - espacioExtraVertical) / 2 - (compacto ? 2 : 6);
-  const radioMax = compacto ? 34 : 60;
-  const radioMin = compacto ? 16 : 24;
+  const espacioExtraVertical = compacto ? 24 : 34;
+  const maxRadioAncho = celdaAncho / 2 - (compacto ? 4 : 8);
+  const maxRadioAlto = (celdaAlto - espacioExtraVertical) / 2 - (compacto ? 2 : 4);
+  const radioMax = compacto ? 30 : 90;
+  const radioMin = compacto ? 14 : 28;
   const radio = Math.max(radioMin, Math.min(radioMax, maxRadioAncho, maxRadioAlto));
 
   const posiciones = Array.from({ length: cantidad }, (_, indice) => {

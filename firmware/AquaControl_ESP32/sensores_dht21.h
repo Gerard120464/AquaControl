@@ -10,9 +10,9 @@
 #include <Arduino.h>
 #include <DHT.h>
 #include "pines_aquacontrol.h"
+#include "firebase_escritura.h"
 
 extern String rutaTanqueBase;
-extern bool escribirFirebaseFloat(const String &path, float valor);
 
 #ifndef DHT21_MIN_LECTURA_MS
 #define DHT21_MIN_LECTURA_MS 2500UL
@@ -60,24 +60,27 @@ inline void iniciar() {
 inline bool procedimientoLeer() {
   unsigned long ahora = millis();
   if (ahora - ultimaLecturaMs() < DHT21_MIN_LECTURA_MS) {
-    return valorValidoTemp(ultimaTempExt()) || valorValidoHum(ultimaHumedad());
+    return false;
   }
 
   ultimaLecturaMs() = ahora;
   float tempExt = dht().readTemperature();
   float humedad = dht().readHumidity();
 
-  if (valorValidoTemp(tempExt)) ultimaTempExt() = tempExt;
-  if (valorValidoHum(humedad)) ultimaHumedad() = humedad;
+  bool tempOk = valorValidoTemp(tempExt);
+  bool humOk = valorValidoHum(humedad);
 
-  if (valorValidoTemp(tempExt) || valorValidoHum(humedad)) {
+  if (tempOk) ultimaTempExt() = tempExt;
+  if (humOk) ultimaHumedad() = humedad;
+
+  if (tempOk || humOk) {
     Serial.printf("[DHT21] Lectura → Text=%.1f°C Hum=%.0f%%\n",
-                  valorValidoTemp(tempExt) ? tempExt : ultimaTempExt(),
-                  valorValidoHum(humedad) ? humedad : ultimaHumedad());
+                  tempOk ? tempExt : ultimaTempExt(),
+                  humOk ? humedad : ultimaHumedad());
     return true;
   }
 
-  Serial.printf("[DHT21] ERROR lectura (raw T=%.1f H=%.1f) — GPIO%d, pull-up 10k\n",
+  Serial.printf("[DHT21] ERROR lectura (raw T=%.1f H=%.1f) — GPIO%d\n",
                 tempExt, humedad, PIN_DHT21);
   return false;
 }
@@ -96,10 +99,10 @@ inline void procedimientoPublicar() {
   bool okHum = false;
 
   if (valorValidoTemp(tempExt)) {
-    okTemp = escribirFirebaseFloat(rutaTanqueBase + "/temperaturaExterna", tempExt);
+    okTemp = escribirSensorFirebaseFloat(rutaTanqueBase + "/temperaturaExterna", tempExt);
   }
   if (valorValidoHum(humedad)) {
-    okHum = escribirFirebaseFloat(rutaTanqueBase + "/humedad", humedad);
+    okHum = escribirSensorFirebaseFloat(rutaTanqueBase + "/humedad", humedad);
   }
 
   if (okTemp || okHum) {

@@ -1,5 +1,6 @@
 /**
- * 8 salidas AC unificadas: PCF8574 (6 salidas: P1,P2,P3,P5,P6,P7) + GPIO.
+ * Salidas AC: PCF8574/8575 (P1-P3 + LEDs) + GPIO.
+ * Arranque: todo OFF → luego solo el estado definido (LEDs / Firebase).
  */
 
 #ifndef SALIDAS_AC_H
@@ -7,28 +8,65 @@
 
 #include <Arduino.h>
 #include "pines_aquacontrol.h"
+#include "pcf_estado.h"
 #include "pcf8574_salidas.h"
 
 class SalidasAc {
  public:
+  /** Primera acción en setup(): apaga PCF antes de delays de sensores. */
+  void inicioTemprano() {
+    for (uint8_t i = 0; i < AC_CANAL_COUNT; i++) {
+      estado_[i] = false;
+    }
+    pcf_.inicioTemprano();
+  }
+
   void begin() {
     for (uint8_t i = 0; i < AC_CANAL_COUNT; i++) {
       estado_[i] = false;
     }
     pcf_.begin();
+
+#if CONTROL_PID_TEMP_ACTIVO
     const uint8_t gpios[] = {
-        PIN_SAL_CALENTADOR, PIN_SAL_NANOBURBUJAS, PIN_SAL_CORRECTOR_PH,
-        PIN_SAL_RECIRCULADOR, PIN_SAL_RESERVA};
+#if !CONTROL_PID_OXIGENO_ACTIVO
+        PIN_SAL_NANOBURBUJAS,
+#endif
+        PIN_SAL_CORRECTOR_PH
+#if !CONTROL_PID_DST_ACTIVO
+        , PIN_SAL_RECIRCULADOR
+#endif
+#if !CONTROL_PID_HUMEDAD_ACTIVO
+        , PIN_SAL_RESERVA
+#endif
+    };
+#else
+    const uint8_t gpios[] = {
+        PIN_SAL_CALENTADOR,
+#if !CONTROL_PID_OXIGENO_ACTIVO
+        PIN_SAL_NANOBURBUJAS,
+#endif
+        PIN_SAL_CORRECTOR_PH
+#if !CONTROL_PID_DST_ACTIVO
+        , PIN_SAL_RECIRCULADOR
+#endif
+#if !CONTROL_PID_HUMEDAD_ACTIVO
+        , PIN_SAL_RESERVA
+#endif
+    };
+#endif
     for (uint8_t pin : gpios) {
       pinMode(pin, OUTPUT);
       digitalWrite(pin, LOW);
     }
+
     Serial.printf(
-        "Salidas: PCF AC activo_%s | LEDs P5-P7 activo_%s + GPIO\n",
+        "Salidas: PCF857%s | AC activo_%s | LEDs activo_%s\n",
+        PCF_CHIP_8575 ? "5" : "4",
         PCF_AC_ACTIVO_LOW ? "LOW" : "HIGH",
         PCF_LED_ACTIVO_HIGH ? "HIGH" : "LOW");
-    // Arranque: todo apagado (respeta polaridad mixta)
-    pcf_.escribirByte(bytePcfTodo_(false));
+
+    aplicarBytesPcf_(false, false, false, false);
   }
 
   void escribirCanal(CanalAc canal, bool encender) {
@@ -47,19 +85,29 @@ class SalidasAc {
         pcf_.escribirPinAc(PCF8574_PIN_P3, encender);
         break;
       case AC_CALENTADOR:
+#if CONTROL_PID_TEMP_ACTIVO
+        // PID controla GPIO13; no escribir ON/OFF aquí
+#else
         digitalWrite(PIN_SAL_CALENTADOR, encender ? HIGH : LOW);
+#endif
         break;
       case AC_NANOBURBUJAS:
+#if !CONTROL_PID_OXIGENO_ACTIVO
         digitalWrite(PIN_SAL_NANOBURBUJAS, encender ? HIGH : LOW);
+#endif
         break;
       case AC_CORRECTOR_PH:
         digitalWrite(PIN_SAL_CORRECTOR_PH, encender ? HIGH : LOW);
         break;
       case AC_RECIRCULADOR:
+#if !CONTROL_PID_DST_ACTIVO
         digitalWrite(PIN_SAL_RECIRCULADOR, encender ? HIGH : LOW);
+#endif
         break;
       case AC_RESERVA:
+#if !CONTROL_PID_HUMEDAD_ACTIVO
         digitalWrite(PIN_SAL_RESERVA, encender ? HIGH : LOW);
+#endif
         break;
       default:
         break;
@@ -69,169 +117,158 @@ class SalidasAc {
   }
 
   void encenderTodas() {
-    const uint8_t byteOn = bytePcfTodo_(true);
-    if (pcf_.escribirByte(byteOn)) {
-      estado_[AC_ALIMENTADOR] = true;
-      estado_[AC_ILUMINACION] = true;
-      estado_[AC_DISPONIBLE] = true;
-      Serial.printf("PCF 6 salidas → ON  OK (0x%02X)\n", byteOn);
-    } else {
-      Serial.println("PCF 6 salidas → ON  FALLO I2C");
-    }
+    aplicarBytesPcf_(true, true, true, true);
+    estado_[AC_ALIMENTADOR] = true;
+    estado_[AC_ILUMINACION] = true;
+    estado_[AC_DISPONIBLE] = true;
+    Serial.printf("PCF → ON (0x%02X%02X)\n", pcf_.estadoPort1(), pcf_.estadoPort0());
 
+#if !CONTROL_PID_TEMP_ACTIVO
     escribirCanal(AC_CALENTADOR, true);
+#endif
+#if !CONTROL_PID_OXIGENO_ACTIVO
     escribirCanal(AC_NANOBURBUJAS, true);
+#endif
     escribirCanal(AC_CORRECTOR_PH, true);
+#if !CONTROL_PID_DST_ACTIVO
     escribirCanal(AC_RECIRCULADOR, true);
+#endif
+#if !CONTROL_PID_HUMEDAD_ACTIVO
     escribirCanal(AC_RESERVA, true);
+#endif
   }
 
   void apagarTodas() {
-    const uint8_t byteOff = bytePcfTodo_(false);
-    bool ok = pcf_.escribirByte(byteOff);
-    if (!ok) {
-      // Reintentos con el byte correcto (no 0xFF a ciegas: apagaría mal los LEDs)
-      for (uint8_t i = 0; i < 4 && !ok; i++) {
-        delay(20);
-        ok = pcf_.escribirByte(byteOff);
-      }
-    }
-    if (ok) {
-      estado_[AC_ALIMENTADOR] = false;
-      estado_[AC_ILUMINACION] = false;
-      estado_[AC_DISPONIBLE] = false;
-      Serial.printf("PCF 6 salidas → OFF OK (0x%02X)\n", byteOff);
-    } else {
-      Serial.println("PCF 6 salidas → OFF FALLO — LEDs pueden quedar ON");
-    }
+    aplicarBytesPcf_(false, false, false, false);
+    estado_[AC_ALIMENTADOR] = false;
+    estado_[AC_ILUMINACION] = false;
+    estado_[AC_DISPONIBLE] = false;
+    Serial.printf("PCF → OFF (0x%02X%02X)\n", pcf_.estadoPort1(), pcf_.estadoPort0());
 
     estado_[AC_CALENTADOR] = true;
     estado_[AC_NANOBURBUJAS] = true;
     estado_[AC_CORRECTOR_PH] = true;
     estado_[AC_RECIRCULADOR] = true;
     estado_[AC_RESERVA] = true;
+#if !CONTROL_PID_TEMP_ACTIVO
     escribirCanal(AC_CALENTADOR, false);
+#endif
+#if !CONTROL_PID_OXIGENO_ACTIVO
     escribirCanal(AC_NANOBURBUJAS, false);
+#endif
     escribirCanal(AC_CORRECTOR_PH, false);
+#if !CONTROL_PID_DST_ACTIVO
     escribirCanal(AC_RECIRCULADOR, false);
+#endif
+#if !CONTROL_PID_HUMEDAD_ACTIVO
     escribirCanal(AC_RESERVA, false);
+#endif
   }
 
   void escribirLedsEstado(bool encender) {
-    pcf_.escribirByte(mezclarLeds_(encender, PCF8574_MASCARA_LEDS));
+    actualizarLedsIndicadores(encender, encender, encender);
   }
 
-  void escribirLedPin(uint8_t pin, bool encender) {
-    if (pin < 5 || pin > 7) return;
-    pcf_.escribirByte(mezclarLeds_(encender, (1u << pin)));
-  }
-
-  /** P5=WiFi, P6=datos, P7=espera config. No toca salidas AC P1-P3. */
-  void actualizarLedsIndicadores(bool wifiOn, bool datosOn, bool esperaOn) {
-    escribirLedPin(PCF8574_LED_WF, wifiOn);
-    escribirLedPin(PCF8574_LED_DATOS, datosOn);
-    escribirLedPin(PCF8574_LED_ESPERA, esperaOn);
-  }
-
-  /** Apaga P1-P3 con el mismo byte que la prueba ON/OFF (preserva LEDs). */
-  void apagarSalidasPcf() {
-    const uint8_t actual = pcf_.estadoActual();
-    uint8_t b = bytePcfTodo_(false);
-    b = (uint8_t)((b & ~PCF8574_MASCARA_LEDS) | (actual & PCF8574_MASCARA_LEDS));
-    if (pcf_.escribirByte(b)) {
-      estado_[AC_ALIMENTADOR] = false;
-      estado_[AC_ILUMINACION] = false;
-      estado_[AC_DISPONIBLE] = false;
+  /** P1-P3 OFF + LEDs según estado del sistema. indicadorHum: espejo P3↔GPIO23. */
+  void actualizarLedsIndicadores(bool wifiOn, bool datosOn, bool esperaOn,
+                                 bool indicadorHum = false) {
+    uint8_t p0 = 0;
+    uint8_t p1 = 0;
+    pcfCalcularBytes(false, wifiOn, datosOn, esperaOn, p0, p1);
+#if INDICADOR_HUM_PCF_P3 && CONTROL_PID_HUMEDAD_ACTIVO
+    if (indicadorHum) {
+#if PCF_AC_ACTIVO_LOW
+      p0 &= (uint8_t)~(1u << PCF8574_PIN_P3);
+#else
+      p0 |= (1u << PCF8574_PIN_P3);
+#endif
     }
+#endif
+    escribirPcfConReintentos_(p0, p1);
   }
 
-  /** Apaga P1-P3 y GPIO; conserva LEDs P5-P7. */
+  void apagarSalidasPcf() {
+    actualizarLedsIndicadores(false, false, false);
+  }
+
   void apagarSalidasAc() {
     apagarSalidasPcf();
+#if !CONTROL_PID_TEMP_ACTIVO
     escribirCanal(AC_CALENTADOR, false);
+#endif
+#if !CONTROL_PID_OXIGENO_ACTIVO
     escribirCanal(AC_NANOBURBUJAS, false);
+#endif
     escribirCanal(AC_CORRECTOR_PH, false);
+#if !CONTROL_PID_DST_ACTIVO
     escribirCanal(AC_RECIRCULADOR, false);
+#endif
+#if !CONTROL_PID_HUMEDAD_ACTIVO
     escribirCanal(AC_RESERVA, false);
+#endif
   }
 
   void aplicarEquipo(const char* nombre, bool encender) {
-#if SALIDAS_PCF_FORZADAS_OFF
-    if (strcmp(nombre, "alimentador") == 0 ||
-        strcmp(nombre, "iluminacion") == 0 ||
-        strcmp(nombre, "disponible") == 0) {
-      apagarSalidasPcf();
-      return;
-    }
-#endif
     if (strcmp(nombre, "alimentador") == 0) {
+#if !SALIDAS_PCF_FORZADAS_OFF
       escribirCanal(AC_ALIMENTADOR, encender);
+#endif
     } else if (strcmp(nombre, "iluminacion") == 0) {
+#if !SALIDAS_PCF_FORZADAS_OFF
       escribirCanal(AC_ILUMINACION, encender);
+#endif
     } else if (strcmp(nombre, "disponible") == 0) {
+#if !SALIDAS_PCF_FORZADAS_OFF
       escribirCanal(AC_DISPONIBLE, encender);
+#endif
     } else if (strcmp(nombre, "calentador") == 0) {
+#if !CONTROL_PID_TEMP_ACTIVO
       escribirCanal(AC_CALENTADOR, encender);
+#endif
     } else if (strcmp(nombre, "nanoburbujas") == 0) {
+#if !CONTROL_PID_OXIGENO_ACTIVO
       escribirCanal(AC_NANOBURBUJAS, encender);
+#endif
     } else if (strcmp(nombre, "correctorPh") == 0 ||
                strcmp(nombre, "corrector_ph") == 0 ||
                strcmp(nombre, "correctorPH") == 0) {
       escribirCanal(AC_CORRECTOR_PH, encender);
     } else if (strcmp(nombre, "recirculador") == 0) {
+#if !CONTROL_PID_DST_ACTIVO
       escribirCanal(AC_RECIRCULADOR, encender);
-    } else if (strcmp(nombre, "reserva") == 0) {
+#endif
+    } else if (strcmp(nombre, "humedificador") == 0) {
+#if !CONTROL_PID_HUMEDAD_ACTIVO
       escribirCanal(AC_RESERVA, encender);
+#endif
+    } else if (strcmp(nombre, "reserva") == 0) {
+#if !CONTROL_PID_HUMEDAD_ACTIVO
+      escribirCanal(AC_RESERVA, encender);
+#endif
     }
   }
 
   bool pcfOk() const { return pcf_.disponible(); }
 
  private:
-  /**
-   * Byte para las 6 salidas:
-   *   AC P1-P3: activo LOW → ON=bit0 OFF=bit1
-   *   LEDs P5-P7: si PCF_LED_ACTIVO_HIGH → ON=bit1 OFF=bit0
-   */
-  static uint8_t bytePcfTodo_(bool encender) {
-    uint8_t b = 0xFF;  // P0/P4 y resto en HIGH por defecto
-#if PCF_AC_ACTIVO_LOW
-    if (encender) {
-      b &= (uint8_t)~PCF8574_MASCARA_AC;
+  void aplicarBytesPcf_(bool acOn, bool wifiOn, bool datosOn, bool esperaOn) {
+    uint8_t p0 = 0;
+    uint8_t p1 = 0;
+    pcfCalcularBytes(acOn, wifiOn, datosOn, esperaOn, p0, p1);
+    if (escribirPcfConReintentos_(p0, p1) && !acOn) {
+      estado_[AC_ALIMENTADOR] = false;
+      estado_[AC_ILUMINACION] = false;
+      estado_[AC_DISPONIBLE] = false;
     }
-    // else: AC bits ya en 1 → apagados
-#else
-    if (encender) {
-      b |= PCF8574_MASCARA_AC;
-    } else {
-      b &= (uint8_t)~PCF8574_MASCARA_AC;
-    }
-#endif
-
-#if PCF_LED_ACTIVO_HIGH
-    if (encender) {
-      b |= PCF8574_MASCARA_LEDS;
-    } else {
-      b &= (uint8_t)~PCF8574_MASCARA_LEDS;
-    }
-#else
-    if (encender) {
-      b &= (uint8_t)~PCF8574_MASCARA_LEDS;
-    }
-    // else: LED bits en 1 → apagados (activo LOW)
-#endif
-    return b;
   }
 
-  uint8_t mezclarLeds_(bool encender, uint8_t mascara) const {
-    uint8_t actual = pcf_.estadoActual();
-#if PCF_LED_ACTIVO_HIGH
-    if (encender) return (uint8_t)(actual | mascara);
-    return (uint8_t)(actual & ~mascara);
-#else
-    if (encender) return (uint8_t)(actual & ~mascara);
-    return (uint8_t)(actual | mascara);
-#endif
+  bool escribirPcfConReintentos_(uint8_t p0, uint8_t p1) {
+    if (pcf_.escribirPuertos(p0, p1)) return true;
+    for (uint8_t i = 0; i < 4; i++) {
+      delay(15);
+      if (pcf_.escribirPuertos(p0, p1)) return true;
+    }
+    return false;
   }
 
   Pcf8574Salidas pcf_;
