@@ -249,12 +249,13 @@ inline void forzarApagado() {
 }
 
 inline void setActivo(bool on) {
+  if (activo() == on) return;
   activo() = on;
   if (!on) {
     forzarApagado();
     return;
   }
-  dispararHabilitado() = false;
+  dispararHabilitado() = potenciaPct_() > 0.5f;
 }
 
 inline void setSetpoint(float t) {
@@ -287,8 +288,10 @@ inline void procedimientoDesdeLoop() {
   const unsigned long ahora = millis();
   if (ahora - ultimoPidMs_() < PID_TEMP_MS) return;
 
-  const float dtSeg = (ahora - ultimoPidMs_()) / 1000.0f;
+  float dtSeg = (ahora - ultimoPidMs_()) / 1000.0f;
   ultimoPidMs_() = ahora;
+  const float dtMax = (PID_TEMP_MS * 2UL) / 1000.0f;
+  if (dtSeg > dtMax) dtSeg = dtMax;
 
   // Usa la sonda local ya leída en este ciclo. No espera el servidor.
   float t = SensorDs18b20::temperaturaAgua();

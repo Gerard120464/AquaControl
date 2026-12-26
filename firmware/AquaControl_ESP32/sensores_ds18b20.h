@@ -41,6 +41,16 @@ inline bool valorValido(float t) {
   return !isnan(t) && t > -5.0f && t < 60.0f && t != -127.0f && t != 85.0f;
 }
 
+inline bool& conversionRapidaPedida() {
+  static bool v = false;
+  return v;
+}
+
+inline unsigned long& conversionRapidaInicioMs() {
+  static unsigned long v = 0;
+  return v;
+}
+
 inline void escanearBus() {
   ds18().begin();
   int n = 0;
@@ -64,6 +74,41 @@ inline void iniciar() {
   escanearBus();
 }
 
+inline void pedirConversionRapida() {
+  if (sensoresDetectados() == 0) {
+    static unsigned long ultimoEscaneo = 0;
+    if (millis() - ultimoEscaneo > 30000UL) {
+      ultimoEscaneo = millis();
+      escanearBus();
+    }
+    if (sensoresDetectados() == 0) return;
+  }
+  ds18().setWaitForConversion(false);
+  ds18().requestTemperatures();
+  conversionRapidaPedida() = true;
+  conversionRapidaInicioMs() = millis();
+}
+
+inline bool conversionRapidaLista() {
+  if (!conversionRapidaPedida()) return false;
+  return millis() - conversionRapidaInicioMs() >=
+         ds18().millisToWaitForConversion(ds18().getResolution());
+}
+
+inline bool leerConversionRapida() {
+  if (!conversionRapidaLista()) return false;
+  float tempAgua = ds18().getTempCByIndex(0);
+  conversionRapidaPedida() = false;
+  ds18().setWaitForConversion(true);
+  if (valorValido(tempAgua)) {
+    ultimaTempAgua() = tempAgua;
+    Serial.printf("[DS18B20] Lectura → T agua=%.2f°C\n", tempAgua);
+    return true;
+  }
+  Serial.printf("[DS18B20] ERROR lectura (raw=%.2f) — revisar GPIO4 y pull-up\n", tempAgua);
+  return false;
+}
+
 /** Solo lectura + log Serial. */
 inline bool procedimientoLeer() {
   if (sensoresDetectados() == 0) {
@@ -76,6 +121,8 @@ inline bool procedimientoLeer() {
     if (sensoresDetectados() == 0) return false;
   }
 
+  conversionRapidaPedida() = false;
+  ds18().setWaitForConversion(true);
   ds18().requestTemperatures();
   float tempAgua = ds18().getTempCByIndex(0);
 
@@ -99,9 +146,9 @@ inline void procedimientoPublicar() {
 
   float tempAgua = ultimaTempAgua();
   if (escribirSensorFirebaseFloat(rutaTanqueBase + "/temperatura", tempAgua)) {
-    Serial.printf("[DS18B20] Firebase OK → T agua=%.2f°C\n", tempAgua);
+    Serial.printf("[DS18B20] servidor OK → T agua=%.2f°C\n", tempAgua);
   } else {
-    Serial.println("[DS18B20] Firebase NO escribió (¿WiFi/Firebase listos?)");
+    Serial.println("[DS18B20] el servidor NO escribió (¿WiFi/servidor listos?)");
   }
 }
 

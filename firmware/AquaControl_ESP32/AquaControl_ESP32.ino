@@ -260,6 +260,8 @@ void procedimientoModoPrueba();
 void aplicarEquiposDesdeFirebase();
 void aplicarAlarmaLocal_();
 void refrescarConfigAlarma_();
+void aplicarCalefactorRapido_();
+void asegurarPidAntesDeEspera_();
 void cargarSetupTemperaturaFirebase();
 void leerSetupTemperaturaDesdeFirebase();
 void cargarSetupHumedadFirebase();
@@ -2285,9 +2287,11 @@ void aplicarEquiposDesdeFirebase() {
     salidasAc.aplicarEquipo("calentador", false);
   }
 #endif
+  aplicarCalefactorRapido_();
 
   refrescarConfigAlarma_();
   aplicarAlarmaLocal_();
+  aplicarCalefactorRapido_();
 
 #if CONTROL_PID_OXIGENO_ACTIVO
   bool nanoOn = false;
@@ -2774,6 +2778,7 @@ void servicioSensores() {
 
   if (ahora - ultimoDht21 >= AC_DHT21_MS) {
     ultimoDht21 = ahora;
+    asegurarPidAntesDeEspera_();
     if (Firebase.ready() && rutaTanqueBase.length() > 0) {
       SensorDht21::procedimientoPublicar();
       datosSensoresActivos = true;
@@ -2786,6 +2791,7 @@ void servicioSensores() {
 
   if (ahora - ultimoDs18b20 >= AC_DS18B20_MS) {
     ultimoDs18b20 = ahora;
+    asegurarPidAntesDeEspera_();
     if (Firebase.ready() && rutaTanqueBase.length() > 0) {
       SensorDs18b20::procedimientoPublicar();
       datosSensoresActivos = true;
@@ -2798,6 +2804,7 @@ void servicioSensores() {
 
   if (ahora - ultimoO2 >= AC_O2_MS) {
     ultimoO2 = ahora;
+    asegurarPidAntesDeEspera_();
     if (Firebase.ready() && rutaTanqueBase.length() > 0) {
       SensorOxigeno::procedimientoPublicar();
       datosSensoresActivos = true;
@@ -2810,6 +2817,7 @@ void servicioSensores() {
 
   if (ahora - ultimoTdsPh >= AC_TDS_PH_MS) {
     ultimoTdsPh = ahora;
+    asegurarPidAntesDeEspera_();
     if (Firebase.ready() && rutaTanqueBase.length() > 0) {
       SensorTds::procedimientoPublicar();
       SensorPh::procedimientoPublicar();
@@ -2958,12 +2966,7 @@ void aplicarSalidasPorBanda() {
               (pideRecambio && ControlPidDst::activo()) ? HIGH : LOW);
 }
 
-/** Sonda local cada 500 ms. El PID calcula y el TRIAC sigue esa salida. */
-void aplicarCalefactorRapido_() {
-  if (millis() - ultimoCalefactor < CALEFACTOR_INTERVAL_MS) return;
-  ultimoCalefactor = millis();
-
-  SensorDs18b20::procedimientoLeer();
+void cerrarCicloPidLocal_() {
   const float t = SensorDs18b20::temperaturaAgua();
   const float sp = ControlPidTemp::setpoint();
   if (!ControlPidTemp::estaActivo() || !SensorDs18b20::valorValido(t) || t >= sp) {
@@ -2973,6 +2976,34 @@ void aplicarCalefactorRapido_() {
   ControlPidTemp::procedimientoDesdeLoop();
 #endif
   aplicarAlarmaLocal_();
+  SensorDs18b20::pedirConversionRapida();
+}
+
+/** Sonda local cada 500 ms. No espera la conversión ni el servidor. */
+void aplicarCalefactorRapido_() {
+  if (SensorDs18b20::conversionRapidaLista()) {
+    SensorDs18b20::leerConversionRapida();
+    ultimoCalefactor = millis();
+    cerrarCicloPidLocal_();
+    return;
+  }
+  if (SensorDs18b20::conversionRapidaPedida()) return;
+  if (millis() - ultimoCalefactor < CALEFACTOR_INTERVAL_MS) return;
+  SensorDs18b20::pedirConversionRapida();
+}
+
+/** Termina la lectura local y el PID antes de una espera HTTPS. */
+void asegurarPidAntesDeEspera_() {
+  if (!SensorDs18b20::conversionRapidaPedida()) {
+    SensorDs18b20::pedirConversionRapida();
+  }
+  const unsigned long inicio = millis();
+  while (SensorDs18b20::conversionRapidaPedida() &&
+         !SensorDs18b20::conversionRapidaLista()) {
+    if (millis() - inicio > 250UL) break;
+    delay(1);
+  }
+  aplicarCalefactorRapido_();
 }
 
 void loop() {
@@ -2996,9 +3027,11 @@ void loop() {
     aplicarAlarmaLocal_();
   }
   if (wifiOk && millis() - ultimoHeartbeat >= HEARTBEAT_MS) {
+    asegurarPidAntesDeEspera_();
     if (publicarHeartbeat()) ultimoHeartbeat = millis();
   }
   aplicarCalefactorRapido_();
+  asegurarPidAntesDeEspera_();
   servicioSensores();
   aplicarAlarmaLocal_();
   turbidez = SensorFlujo::ultimaLectura();
@@ -3054,22 +3087,27 @@ void loop() {
 
   if (ahora - ultimoSalidasBanda >= EQUIPOS_INTERVAL_MS) {
     ultimoSalidasBanda = ahora;
+    asegurarPidAntesDeEspera_();
     aplicarSalidasPorBanda();
     aplicarCalefactorRapido_();
   }
 
   if (ahora - ultimoHistorico >= HISTORICO_INTERVAL_MS) {
     ultimoHistorico = ahora;
+    asegurarPidAntesDeEspera_();
     publicarHistorico();
     aplicarCalefactorRapido_();
   }
 
   if (ahora - ultimoEquipos >= EQUIPOS_INTERVAL_MS) {
     ultimoEquipos = ahora;
+    asegurarPidAntesDeEspera_();
     aplicarEquiposDesdeFirebase();
+    aplicarCalefactorRapido_();
 #if CONTROL_PID_TEMP_ACTIVO
     leerSetupTemperaturaDesdeFirebase();
 #endif
+    aplicarCalefactorRapido_();
 #if CONTROL_PID_HUMEDAD_ACTIVO
     leerSetupHumedadDesdeFirebase();
 #endif
@@ -3086,6 +3124,7 @@ void loop() {
 #endif
     leerVolumenDesdeFirebase();
     leerHomogenizacionDesdeFirebase();
+    aplicarCalefactorRapido_();
     actualizarLedsEstado();
     aplicarCalefactorRapido_();
   }
