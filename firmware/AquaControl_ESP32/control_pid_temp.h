@@ -38,7 +38,7 @@
 
 /** Periodo de cálculo PID (ms) — el agua es lenta */
 #ifndef PID_TEMP_MS
-#define PID_TEMP_MS 2000UL
+#define PID_TEMP_MS 500UL
 #endif
 
 /** Ganancias PID (ajustar en campo) */

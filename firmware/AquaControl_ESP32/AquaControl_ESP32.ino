@@ -195,10 +195,12 @@ unsigned long ultimoHistorico5Min = 0;
 unsigned long ultimoAvisoConfig = 0;
 unsigned long ultimoEquipos = 0;
 unsigned long ultimoSalidasBanda = 0;
+unsigned long ultimoCalefactor = 0;
 unsigned long ultimoWifiRetry = 0;
 bool configRecibidaEnSesion = false;
 AcEstadoSistema estadoSistema = AC_ESTADO_INICIO;
 #define EQUIPOS_INTERVAL_MS 5000
+#define CALEFACTOR_INTERVAL_MS 500
 unsigned long pausaFirebaseHasta = 0;
 bool firebaseBeginHecho = false;
 String ultimoDiagnostico = "Iniciando...";
@@ -256,6 +258,8 @@ void servicioSensores();
 void rutinaPruebaLedsSalidas();
 void procedimientoModoPrueba();
 void aplicarEquiposDesdeFirebase();
+void aplicarAlarmaLocal_();
+void refrescarConfigAlarma_();
 void cargarSetupTemperaturaFirebase();
 void leerSetupTemperaturaDesdeFirebase();
 void cargarSetupHumedadFirebase();
@@ -2021,31 +2025,44 @@ bool lecturaFueraDeBanda_(float lectura, float setpoint, float histeresisPct,
  * Histéresis y sentido guardados en alarmaBanda/{sensor}.
  * Si el usuario no los cambió, valen los de la tabla.
  */
+struct BandaAlarmaSlot_ {
+  const char *sensor;
+  float hist;
+  uint8_t sent;
+  unsigned long ms;
+  bool lista;
+};
+BandaAlarmaSlot_ bandaAlarmaCache_[8] = {};
+
+struct AlarmaHabSlot_ {
+  const char *sensor;
+  bool habilitada;
+  bool lista;
+};
+AlarmaHabSlot_ alarmaHabCache_[8] = {};
+
 void bandaAlarma_(const char *sensor, float histDef, uint8_t sentDef,
-                  float &hist, uint8_t &sent) {
-  struct Slot {
-    const char *sensor;
-    float hist;
-    uint8_t sent;
-    unsigned long ms;
-    bool lista;
-  };
-  static Slot cache[8] = {};
-  Slot *libre = nullptr;
+                  float &hist, uint8_t &sent, bool consultarServidor = true) {
+  BandaAlarmaSlot_ *libre = nullptr;
   for (uint8_t i = 0; i < 8; i++) {
-    if (cache[i].sensor == nullptr && libre == nullptr) libre = &cache[i];
-    if (cache[i].sensor != nullptr && strcmp(cache[i].sensor, sensor) == 0) {
-      if (cache[i].lista && millis() - cache[i].ms < 20000UL) {
-        hist = cache[i].hist;
-        sent = cache[i].sent;
+    if (bandaAlarmaCache_[i].sensor == nullptr && libre == nullptr) {
+      libre = &bandaAlarmaCache_[i];
+    }
+    if (bandaAlarmaCache_[i].sensor != nullptr &&
+        strcmp(bandaAlarmaCache_[i].sensor, sensor) == 0) {
+      if (bandaAlarmaCache_[i].lista &&
+          (!consultarServidor || millis() - bandaAlarmaCache_[i].ms < 20000UL)) {
+        hist = bandaAlarmaCache_[i].hist;
+        sent = bandaAlarmaCache_[i].sent;
         return;
       }
-      libre = &cache[i];
+      libre = &bandaAlarmaCache_[i];
       break;
     }
   }
   hist = histDef;
   sent = sentDef;
+  if (!consultarServidor) return;
   float leida = NAN;
   if (leerFloatFirebase(rutaTanqueBase + "/alarmaBanda/" + sensor + "/histeresis",
                         leida) &&
@@ -2066,6 +2083,56 @@ void bandaAlarma_(const char *sensor, float histDef, uint8_t sentDef,
     libre->sent = sent;
     libre->ms = millis();
     libre->lista = true;
+  }
+}
+
+bool alarmaSensorHabilitadaLocal_(const char *sensor) {
+  for (uint8_t i = 0; i < 8; i++) {
+    if (alarmaHabCache_[i].sensor != nullptr &&
+        strcmp(alarmaHabCache_[i].sensor, sensor) == 0) {
+      return alarmaHabCache_[i].lista && alarmaHabCache_[i].habilitada;
+    }
+  }
+  return false;
+}
+
+void guardarAlarmaHabLocal_(const char *sensor, bool habilitada) {
+  AlarmaHabSlot_ *libre = nullptr;
+  for (uint8_t i = 0; i < 8; i++) {
+    if (alarmaHabCache_[i].sensor == nullptr && libre == nullptr) {
+      libre = &alarmaHabCache_[i];
+    }
+    if (alarmaHabCache_[i].sensor != nullptr &&
+        strcmp(alarmaHabCache_[i].sensor, sensor) == 0) {
+      alarmaHabCache_[i].habilitada = habilitada;
+      alarmaHabCache_[i].lista = true;
+      return;
+    }
+  }
+  if (libre != nullptr) {
+    libre->sensor = sensor;
+    libre->habilitada = habilitada;
+    libre->lista = true;
+  }
+}
+
+void refrescarConfigAlarma_() {
+  static const char *sensores[] = {
+    "oxigeno", "tds", "ph", "orp", "luminosidad", "temperatura", "turbidez", "humedad"
+  };
+  static const float histDef[] = {5.0f, 10.0f, 5.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f};
+  static const uint8_t sentDef[] = {0, 1, 2, 2, 0, 2, 1, 0};
+  for (uint8_t i = 0; i < 8; i++) {
+    guardarAlarmaHabLocal_(sensores[i], leerAlarmaSensor(sensores[i]));
+    for (uint8_t j = 0; j < 8; j++) {
+      if (bandaAlarmaCache_[j].sensor != nullptr &&
+          strcmp(bandaAlarmaCache_[j].sensor, sensores[i]) == 0) {
+        bandaAlarmaCache_[j].lista = false;
+      }
+    }
+    float hist = histDef[i];
+    uint8_t sent = sentDef[i];
+    bandaAlarma_(sensores[i], histDef[i], sentDef[i], hist, sent, true);
   }
 }
 
@@ -2094,7 +2161,8 @@ void setupPublicado_(const char *principal, const char *legado, float minV,
 /**
  * P1 (bit 1, pin 5) suena si una variable habilitada queda fuera de su banda.
  * No mira el interruptor equipos/alarma.
- * Todas las filas usan el valor publicado y su setup.
+ * La decisión usa la sonda local y la última banda guardada.
+ * No espera consultas al servidor.
  * La dosificación de pH no sale de aquí.
  */
 bool alarmaSensorDisparada(const char *&motivo) {
@@ -2102,96 +2170,80 @@ bool alarmaSensorDisparada(const char *&motivo) {
   float hist = 0.0f;
   uint8_t sent = 0;
 
-  if (leerAlarmaSensor("oxigeno")) {
-    float v = NAN;
-    publicado_("oxigeno", v);
-    float sp = ControlPidO2::setpoint();
-    setupPublicado_("setup_oxigeno", nullptr, 3.0f, 15.0f, sp);
-    bandaAlarma_("oxigeno", 5.0f, 0, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("oxigeno")) {
+    const float v = SensorOxigeno::oxigenoDisuelto();
+    const float sp = ControlPidO2::setpoint();
+    bandaAlarma_("oxigeno", 5.0f, 0, hist, sent, false);
     if (v > 0.0f && SensorOxigeno::valorValido(v) &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "oxigeno";
       return true;
     }
   }
-  if (leerAlarmaSensor("tds")) {
-    float v = NAN;
-    publicadoUno_("tds", "dst", v);
-    float sp = ControlPidDst::setpoint();
-    setupPublicado_("setup_DST", "setup_tds", 0.0f, 2000.0f, sp);
-    bandaAlarma_("tds", 10.0f, 1, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("tds")) {
+    const float v = SensorTds::dstPpm();
+    const float sp = ControlPidDst::setpoint();
+    bandaAlarma_("tds", 10.0f, 1, hist, sent, false);
     if (v > 0.0f && SensorTds::valorValido(v) &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "DST";
       return true;
     }
   }
-  if (leerAlarmaSensor("ph")) {
-    float v = NAN;
-    publicadoUno_("ph", nullptr, v);
-    float sp = ControlPidPh::setpoint();
-    setupPublicado_("setup_PH", "setup_ph", 5.0f, 9.0f, sp);
-    bandaAlarma_("ph", 5.0f, 2, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("ph")) {
+    const float v = SensorPh::phAgua();
+    const float sp = ControlPidPh::setpoint();
+    bandaAlarma_("ph", 5.0f, 2, hist, sent, false);
     if (v > 0.0f && SensorPh::valorValido(v) &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "pH";
       return true;
     }
   }
-  if (leerAlarmaSensor("orp")) {
-    float v = NAN;
-    publicadoUno_("orp", "rop", v);
-    float sp = ControlPidRop::setpoint();
-    setupPublicado_("setup_ORP", "setup_ROP", 0.0f, 2000.0f, sp);
-    bandaAlarma_("orp", 10.0f, 2, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("orp")) {
+    const float v = SensorRop::ropMv();
+    const float sp = ControlPidRop::setpoint();
+    bandaAlarma_("orp", 10.0f, 2, hist, sent, false);
     if (v > 0.0f && SensorRop::valorValido(v) &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "ORP";
       return true;
     }
   }
-  if (leerAlarmaSensor("luminosidad")) {
-    float v = NAN;
-    publicado_("luminosidad", v);
-    float sp = EepromControl::luminosidadObjetivo();
-    setupPublicado_("setup_luminosidad", nullptr, 0.0f, 100.0f, sp);
-    bandaAlarma_("luminosidad", 10.0f, 0, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("luminosidad")) {
+    const float v = SensorLuminosidad::porcentaje();
+    const float sp = EepromControl::luminosidadObjetivo();
+    bandaAlarma_("luminosidad", 10.0f, 0, hist, sent, false);
     if (SensorLuminosidad::valorValido(v) &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "luminosidad";
       return true;
     }
   }
-  if (leerAlarmaSensor("temperatura")) {
-    float v = NAN;
-    publicado_("temperatura", v);
-    float sp = ControlPidTemp::setpoint();
-    setupPublicado_("setup_temperatura", nullptr, 5.0f, 45.0f, sp);
-    bandaAlarma_("temperatura", 10.0f, 2, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("temperatura")) {
+    const float v = SensorDs18b20::temperaturaAgua();
+    const float sp = ControlPidTemp::setpoint();
+    bandaAlarma_("temperatura", 10.0f, 2, hist, sent, false);
     if (SensorDs18b20::valorValido(v) &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "temperatura";
       return true;
     }
   }
-  if (leerAlarmaSensor("turbidez")) {
-    float v = NAN;
-    publicado_("turbidez", v);
-    float sp = EepromControl::transparenciaObjetivo();
-    setupPublicado_("setup_transparencia", nullptr, 0.0f, 100.0f, sp);
-    bandaAlarma_("turbidez", 10.0f, 1, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("turbidez")) {
+    const float v = SensorFlujo::ultimaLectura();
+    const float sp = EepromControl::transparenciaObjetivo();
+    bandaAlarma_("turbidez", 10.0f, 1, hist, sent, false);
     if (isfinite(v) && v >= 0.0f && v <= 100.0f &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "turbidez";
       return true;
     }
   }
-  if (leerAlarmaSensor("humedad")) {
-    float v = NAN;
-    publicado_("humedad", v);
-    float sp = ControlPidHum::setpoint();
-    setupPublicado_("setup_humedad", nullptr, 10.0f, 99.0f, sp);
-    bandaAlarma_("humedad", 10.0f, 0, hist, sent);
+  if (alarmaSensorHabilitadaLocal_("humedad")) {
+    const float v = SensorDht21::humedadAmbiente();
+    const float sp = ControlPidHum::setpoint();
+    bandaAlarma_("humedad", 10.0f, 0, hist, sent, false);
     if (SensorDht21::valorValidoHum(v) &&
         lecturaFueraDeBanda_(v, sp, hist, sent)) {
       motivo = "humedad";
@@ -2199,6 +2251,19 @@ bool alarmaSensorDisparada(const char *&motivo) {
     }
   }
   return false;
+}
+
+void aplicarAlarmaLocal_() {
+  const char *motivo = "ninguna";
+  const bool sonar = alarmaSensorDisparada(motivo);
+  salidasAc.aplicarEquipo("alarma", sonar);
+  static bool ultimoSonar = false;
+  static String ultimoMotivo;
+  if (sonar != ultimoSonar || ultimoMotivo != motivo) {
+    ultimoSonar = sonar;
+    ultimoMotivo = motivo;
+    Serial.printf("[ALARMA] P1 %s (%s)\n", sonar ? "ON" : "OFF", motivo);
+  }
 }
 
 void aplicarEquiposDesdeFirebase() {
@@ -2221,16 +2286,8 @@ void aplicarEquiposDesdeFirebase() {
   }
 #endif
 
-  const char *motivo = "ninguna";
-  const bool sonar = alarmaSensorDisparada(motivo);
-  salidasAc.aplicarEquipo("alarma", sonar);
-  static bool ultimoSonar = false;
-  static String ultimoMotivo;
-  if (sonar != ultimoSonar || ultimoMotivo != motivo) {
-    ultimoSonar = sonar;
-    ultimoMotivo = motivo;
-    Serial.printf("[ALARMA] P1 %s (%s)\n", sonar ? "ON" : "OFF", motivo);
-  }
+  refrescarConfigAlarma_();
+  aplicarAlarmaLocal_();
 
 #if CONTROL_PID_OXIGENO_ACTIVO
   bool nanoOn = false;
@@ -2703,6 +2760,10 @@ void setup() {
   ultimoO2 = millis() - AC_O2_MS;
   ultimoTdsPh = millis() - AC_TDS_PH_MS;
   servicioSensores();
+  if (Firebase.ready() && rutaTanqueBase.length() > 0) {
+    refrescarConfigAlarma_();
+  }
+  aplicarAlarmaLocal_();
   actualizarLedsEstado();
   turbidez = SensorFlujo::ultimaLectura();
   Serial.printf("turbidez %.1f %%\n", turbidez);
@@ -2720,6 +2781,7 @@ void servicioSensores() {
     } else {
       SensorDht21::procedimientoLeer();
     }
+    aplicarCalefactorRapido_();
   }
 
   if (ahora - ultimoDs18b20 >= AC_DS18B20_MS) {
@@ -2731,6 +2793,7 @@ void servicioSensores() {
     } else {
       SensorDs18b20::procedimientoLeer();
     }
+    aplicarCalefactorRapido_();
   }
 
   if (ahora - ultimoO2 >= AC_O2_MS) {
@@ -2742,6 +2805,7 @@ void servicioSensores() {
     } else {
       SensorOxigeno::procedimientoLeer();
     }
+    aplicarCalefactorRapido_();
   }
 
   if (ahora - ultimoTdsPh >= AC_TDS_PH_MS) {
@@ -2764,6 +2828,7 @@ void servicioSensores() {
     } else {
       SensorFlujo::procedimientoLeer();
     }
+    aplicarCalefactorRapido_();
   }
 
   // Gráficas 24 h: un punto cada 5 min (288 puntos/día)
@@ -2841,25 +2906,12 @@ void servicioSensores() {
 void aplicarSalidasPorBanda() {
   float hist = 0.0f;
   uint8_t sent = 0;
-  bool pideCalefactor = false;
   bool pideNanoOxigeno = false;
   bool pideNanoOrp = false;
   bool pideRecircOxigeno = false;
   bool pideRecircOrp = false;
   bool pideRecambio = false;
 
-  {
-    float t = NAN;
-    publicado_("temperatura", t);
-    float sp = ControlPidTemp::setpoint();
-    setupPublicado_("setup_temperatura", nullptr, 5.0f, 45.0f, sp);
-    bandaAlarma_("temperatura", 10.0f, 2, hist, sent);
-    /* El calefactor solo calienta. Por encima del setup, GPIO13 queda OFF. */
-    const float bajoTemp = sp * (1.0f - hist / 100.0f);
-    if (SensorDs18b20::valorValido(t) && t < bajoTemp) {
-      pideCalefactor = true;
-    }
-  }
   {
     float o2 = NAN;
     publicado_("oxigeno", o2);
@@ -2898,14 +2950,30 @@ void aplicarSalidasPorBanda() {
 
   const bool nanoHab = ControlPidO2::activo();
   const bool recircHab = ControlPidRop::activo_();
-  digitalWrite(PIN_SAL_CALENTADOR,
-              (pideCalefactor && ControlPidTemp::estaActivo()) ? HIGH : LOW);
   digitalWrite(PIN_SAL_NANOBURBUJAS,
               ((pideNanoOxigeno || pideNanoOrp) && nanoHab) ? HIGH : LOW);
   digitalWrite(PIN_SAL_RECIRCULACION,
               ((pideRecircOxigeno || pideRecircOrp) && recircHab) ? HIGH : LOW);
   digitalWrite(PIN_SAL_RECIRCULADOR,
               (pideRecambio && ControlPidDst::activo()) ? HIGH : LOW);
+}
+
+/** GPIO13 cada 500 ms con la sonda local. No espera la publicación ni el servidor. */
+void aplicarCalefactorRapido_() {
+  if (millis() - ultimoCalefactor < CALEFACTOR_INTERVAL_MS) return;
+  ultimoCalefactor = millis();
+
+  SensorDs18b20::procedimientoLeer();
+  const float t = SensorDs18b20::temperaturaAgua();
+  const float sp = ControlPidTemp::setpoint();
+  float hist = 10.0f;
+  uint8_t sent = 2;
+  bandaAlarma_("temperatura", 10.0f, 2, hist, sent, false);
+  const float bajoTemp = sp * (1.0f - hist / 100.0f);
+  const bool pide = ControlPidTemp::estaActivo() &&
+                    SensorDs18b20::valorValido(t) && t < bajoTemp;
+  digitalWrite(PIN_SAL_CALENTADOR, pide ? HIGH : LOW);
+  aplicarAlarmaLocal_();
 }
 
 void loop() {
@@ -2919,11 +2987,21 @@ void loop() {
     return;
   }
 
+  aplicarCalefactorRapido_();
+  aplicarAlarmaLocal_();
   monitorearWiFi();
+  static bool alarmaConfigLista = false;
+  if (!alarmaConfigLista && Firebase.ready() && rutaTanqueBase.length() > 0) {
+    refrescarConfigAlarma_();
+    alarmaConfigLista = true;
+    aplicarAlarmaLocal_();
+  }
   if (wifiOk && millis() - ultimoHeartbeat >= HEARTBEAT_MS) {
     if (publicarHeartbeat()) ultimoHeartbeat = millis();
   }
+  aplicarCalefactorRapido_();
   servicioSensores();
+  aplicarAlarmaLocal_();
   turbidez = SensorFlujo::ultimaLectura();
 #if CONTROL_PID_TEMP_ACTIVO
   ControlPidTemp::procedimientoDesdeLoop();
@@ -2978,11 +3056,13 @@ void loop() {
   if (ahora - ultimoSalidasBanda >= EQUIPOS_INTERVAL_MS) {
     ultimoSalidasBanda = ahora;
     aplicarSalidasPorBanda();
+    aplicarCalefactorRapido_();
   }
 
   if (ahora - ultimoHistorico >= HISTORICO_INTERVAL_MS) {
     ultimoHistorico = ahora;
     publicarHistorico();
+    aplicarCalefactorRapido_();
   }
 
   if (ahora - ultimoEquipos >= EQUIPOS_INTERVAL_MS) {
@@ -3008,6 +3088,7 @@ void loop() {
     leerVolumenDesdeFirebase();
     leerHomogenizacionDesdeFirebase();
     actualizarLedsEstado();
+    aplicarCalefactorRapido_();
   }
 
   afirmarAlimentacionSiHayPulso();
