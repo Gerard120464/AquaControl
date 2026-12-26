@@ -20,13 +20,28 @@
  *   Dirección 96  → número tanque (1 byte)
  *   Dirección 97  → marca 0xA5 = configurado
  *   Dirección 98  → USUARIO (16 bytes)
- *   Dirección 114 → magic setup (0xAE)
+ *   Dirección 114 → magic setup (0xB0)
  *   Dirección 115 → setup_temperatura (float)
  *   Dirección 119 → setup_humedad (float)
  *   Dirección 123 → setup_oxigeno (float)
  *   Dirección 127 → setup_DST (float)
  *   Dirección 131 → setup_PH (float)
  *   Dirección 135 → setup_ORP (float)
+ *   Dirección 139 → volumen del tanque (float, litros)
+ *   Dirección 143 → setup_homogenizacion (float, segundos)
+ *   Dirección 147 → setup_luminosidad (float, %)
+ *   Dirección 151 → setup_transparencia (float, %)
+ *   Dirección 155 → alimentación (magic 0xC2, especie, semana, peces,
+ *                    setup_gramos_vuelta, setup_vueltas_segundo y la tabla diaria)
+ *   Dosis: (alimento diario × peces × % temperatura × luz) ÷ veces al día.
+ *   El pulso escribe GPIO23 durante el tiempo calculado.
+ *   La alarma es P1 del PCF8574 (bit 1, pin 5).
+ *   Sin tabla en Firebase se usa la tabla de fábrica y el pulso no se corta.
+ *   prueba_alimentacion = 1 dispara el pulso. Semana, peces, ración,
+ *   temperatura y luz salen de lo que la tarjeta ya tiene.
+ *   El horario no corta el pulso de prueba.
+ *   El cálculo no se escribe en Firebase.
+ *   Pines sin cambio. Sin temperatura válida el porcentaje queda en 100 %.
  *
  *   Sin WiFi: la tarjeta recupera estos setup_* de EEPROM y normaliza el control.
  *
@@ -43,6 +58,15 @@
  * Librerías: Firebase ESP Client, BluetoothSerial, EEPROM, WiFi
  *   DHT sensor library + Adafruit Unified Sensor (DHT21 GPIO05)
  *   OneWire + DallasTemperature (DS18B20 GPIO04)
+ *   LDR luminosidad — ADC GPIO39 (voltaje mínimo = 100 %, máximo = 0 %)
+ *   TDS Meter V1 — pin A en GPIO35 (0–2,3 V → ppm)
+ *   pH — electrodo BNC en GPIO32 (1,7 V reales en el pin = pH 7; el ADC lee 0,05 V de más)
+ *
+ * Dispositivo = salida, en este orden. Apagado → OFF.
+ *   1 Calefactor GPIO13 | 2 Nanoburbujas GPIO14
+ *   3 Recirculacion GPIO18 | 4 Recambio GPIO19
+ *   5 Alarma P1 (suena si una variable habilitada sale de su banda) | 6 Alimentacion GPIO23
+ *   7 Ph Alcalino P2 | 8 Ph Acido P3
  */
 
 #include <Arduino.h>
@@ -53,7 +77,7 @@
 #include <WiFiClientSecure.h>
 #include <BluetoothSerial.h>
 #include <EEPROM.h>
-#include <Firebase_ESP_Client.h>
+#include "red_puente.h"
 
 #include <time.h>
 
@@ -68,6 +92,9 @@
 #include "control_pid_oxigeno.h"
 #include "control_pid_dst.h"
 #include "control_pid_rop.h"
+#include "control_pid_ph.h"
+#include "control_pid_luminosidad.h"
+#include "control_alimentacion.h"
 #include "eeprom_control.h"
 #include "sensores_oxigeno.h"
 #include "sensores_tds.h"
@@ -76,6 +103,14 @@
 #include "sensores_luminosidad.h"
 #include "sensores_flujo.h"
 #include "firebase_escritura.h"
+
+#ifndef ARDUINO_ISR_ATTR
+#define ARDUINO_ISR_ATTR IRAM_ATTR
+#endif
+
+#ifndef FIRMWARE_AQUACONTROL
+#define FIRMWARE_AQUACONTROL "2026-11-07-alimentacion"
+#endif
 
 #ifndef BORRAR_EEPROM_AL_INICIAR
 #define BORRAR_EEPROM_AL_INICIAR 0
@@ -120,7 +155,10 @@ const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = -18000;
 const int daylightOffset_sec = 0;
 
-// Pines sensores: ver pines_aquacontrol.h
+// Pines sensores (definidos en pines_aquacontrol.h)
+//   LDR luminosidad ADC GPIO39 | ROP ADC GPIO34 | pH electrodo BNC ADC GPIO32
+//   O2 ADC GPIO33 | Flujo GPIO36 | TDS Meter V1 pin A GPIO35
+//   DS18B20 GPIO04 | DHT21 GPIO05
 
 // ==================== OBJETOS ====================
 SalidasAc salidasAc;
@@ -164,6 +202,7 @@ unsigned long pausaFirebaseHasta = 0;
 bool firebaseBeginHecho = false;
 String ultimoDiagnostico = "Iniciando...";
 bool datosSensoresActivos = false;
+float turbidez = NAN;  // % de GPIO36. 0 % = 1,6 V. 100 % = 0 V.
 
 // ==================== EEPROM ====================
 String leerEEPROM(int addr, int maxLen) {
@@ -225,8 +264,17 @@ void cargarSetupDstFirebase();
 void leerSetupDstDesdeFirebase();
 void cargarSetupPhFirebase();
 void leerSetupPhDesdeFirebase();
+void cargarVolumenFirebase();
+void leerVolumenDesdeFirebase();
+void cargarHomogenizacionFirebase();
+void leerHomogenizacionDesdeFirebase();
 void cargarSetupRopFirebase();
 void leerSetupRopDesdeFirebase();
+void cargarSetupLuminosidadFirebase();
+void leerSetupLuminosidadDesdeFirebase();
+void cargarSetupTransparenciaFirebase();
+void leerSetupTransparenciaDesdeFirebase();
+void sincronizarAlimentacionDesdeFirebase();
 void cargarEquipoHumedificadorFirebase();
 void cargarEquipoNanoburbujasFirebase();
 void cargarEquipoCalentadorFirebase();
@@ -477,34 +525,59 @@ String baseUrlFirebase() {
   return base;
 }
 
-int httpFirebaseGet(const String &ruta, String &cuerpo) {
+static int httpAlPuente(const char *metodo, const String &ruta, const String &cuerpoJson,
+                        String &cuerpo) {
   HTTPClient http;
-  WiFiClientSecure client;
-  client.setInsecure();
-
   String url = baseUrlFirebase() + ruta;
-  http.setTimeout(12000);
-  http.begin(client, url);
-  int code = http.GET();
-  cuerpo = http.getString();
-  http.end();
+  http.setTimeout(8000);
+  http.setReuse(false);
+  http.useHTTP10(true);
+  int code = -1;
+  if (url.startsWith("https://")) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(8000);
+    http.begin(client, url);
+    http.addHeader("Connection", "close");
+    if (strcmp(metodo, "GET") == 0) code = http.GET();
+    else {
+      http.addHeader("Content-Type", "application/json");
+      code = http.sendRequest(metodo, (uint8_t *)cuerpoJson.c_str(), cuerpoJson.length());
+    }
+    cuerpo = http.getString();
+    http.end();
+    client.stop();
+  } else {
+    WiFiClient client;
+    client.setTimeout(8000);
+    http.begin(client, url);
+    http.addHeader("Connection", "close");
+    if (strcmp(metodo, "GET") == 0) code = http.GET();
+    else {
+      http.addHeader("Content-Type", "application/json");
+      code = http.sendRequest(metodo, (uint8_t *)cuerpoJson.c_str(), cuerpoJson.length());
+    }
+    cuerpo = http.getString();
+    http.end();
+    client.stop();
+  }
   delay(30);
   return code;
 }
 
-int httpFirebasePut(const String &ruta, const String &cuerpoJson) {
-  HTTPClient http;
-  WiFiClientSecure client;
-  client.setInsecure();
+int httpFirebaseGet(const String &ruta, String &cuerpo) {
+  return httpAlPuente("GET", ruta, "", cuerpo);
+}
 
-  String url = baseUrlFirebase() + ruta;
-  http.setTimeout(12000);
-  http.begin(client, url);
-  http.addHeader("Content-Type", "application/json");
-  int code = http.PUT(cuerpoJson);
-  http.end();
-  delay(30);
-  return code;
+int httpFirebasePut(const String &ruta, const String &cuerpoJson) {
+  String ignorar;
+  return httpAlPuente("PUT", ruta, cuerpoJson, ignorar);
+}
+
+/** Fusiona campos. A diferencia de PUT, no borra clave, tanques ni setpoints. */
+int httpFirebasePatch(const String &ruta, const String &cuerpoJson) {
+  String ignorar;
+  return httpAlPuente("PATCH", ruta, cuerpoJson, ignorar);
 }
 
 /** Escribe diagnostico en Firebase sin Auth (reglas abiertas). La app lo lee en campo. */
@@ -540,30 +613,6 @@ bool publicarDiagnostico(const String &estado, const String &mensaje) {
 
   Serial.println("[Diag app] " + estado + " -> " + mensaje);
   return ok;
-}
-
-String extraerValorClaveJson(const String &json) {
-  int p = json.indexOf("\"clave\"");
-  if (p < 0) p = json.indexOf("\"Clave\"");
-  if (p < 0) return "";
-
-  int sep = json.indexOf(':', p);
-  if (sep < 0) return "";
-
-  int i = sep + 1;
-  while (i < (int)json.length() && (json[i] == ' ' || json[i] == '\t')) i++;
-
-  if (i >= (int)json.length()) return "";
-
-  if (json[i] == '"') {
-    int fin = json.indexOf('"', i + 1);
-    if (fin < 0) return "";
-    return json.substring(i + 1, fin);
-  }
-
-  int fin = i;
-  while (fin < (int)json.length() && json[fin] != ',' && json[fin] != '}') fin++;
-  return json.substring(i, fin);
 }
 
 // ==================== CONFIGURACION TARJETA ====================
@@ -648,10 +697,11 @@ bool parsearConfiguracionTarjeta(const String &data) {
 bool validarClaveAppHttp(const String &usuario, const String &claveApp) {
   if (WiFi.status() != WL_CONNECTED) return false;
 
-  const char *rutas[] = {".json", "/Clave.json", "/clave.json"};
+  /* Solo el campo clave. El .json completo trae histórico y puede tumbar la ESP32. */
+  const char *rutas[] = {"/clave.json", "/Clave.json"};
   String claveFb = "";
 
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 2; i++) {
     String body;
     String ruta = usuario + rutas[i];
     int code = httpFirebaseGet(ruta, body);
@@ -659,28 +709,24 @@ bool validarClaveAppHttp(const String &usuario, const String &claveApp) {
     Serial.printf("GET /%s -> HTTP %d\n", ruta.c_str(), code);
 
     if (code == 401 || code == 403) {
-      Serial.println("Firebase bloquea lectura del usuario");
+      Serial.println("El servidor bloquea lectura del usuario");
       return false;
     }
 
     if (code != 200) continue;
     if (body == "null" || body.length() == 0) continue;
 
-    if (i == 0) {
-      claveFb = extraerValorClaveJson(body);
-    } else {
-      claveFb = body;
-      claveFb.trim();
-      if (claveFb.startsWith("\"")) {
-        claveFb.remove(0, 1);
-        if (claveFb.endsWith("\"")) claveFb.remove(claveFb.length() - 1, 1);
-      }
+    claveFb = body;
+    claveFb.trim();
+    if (claveFb.startsWith("\"")) {
+      claveFb.remove(0, 1);
+      if (claveFb.endsWith("\"")) claveFb.remove(claveFb.length() - 1, 1);
     }
 
     claveFb.trim();
     if (claveFb.length() == 0) continue;
 
-    Serial.print("Clave en Firebase: [");
+    Serial.print("Clave en el servidor: [");
     Serial.print(claveFb);
     Serial.println("]");
 
@@ -694,7 +740,7 @@ bool validarClaveAppHttp(const String &usuario, const String &claveApp) {
     return false;
   }
 
-  Serial.println("USUARIO no encontrado en Firebase");
+  Serial.println("USUARIO no encontrado en el servidor");
   return false;
 }
 
@@ -715,7 +761,7 @@ bool procesarLineaConfiguracion(const String &data) {
 
   Serial.printf(">>> OK en RAM -> USUARIO=%s RED=%s TANQUE=%d (%s)\n",
                 usuarioFirebase.c_str(), redWifi.c_str(), numeroTanque, tanqueId.c_str());
-  Serial.println(">>> Siguiente: conectar WiFi → EEPROM solo si WiFi OK → nodos Firebase");
+  Serial.println(">>> Siguiente: conectar WiFi → EEPROM solo si WiFi OK → nodos del servidor");
   configRecibidaEnSesion = true;
   return true;
 }
@@ -814,12 +860,20 @@ void sistemaNoConfigurado() {
 
 bool nodoUsuarioExiste() {
   String body;
-  int code = httpFirebaseGet(usuarioFirebase + ".json", body);
-  return code == 200 && body.length() > 0 && body != "null";
+  /* shallow no descarga tanques ni histórico. Si la lectura falla, se asume
+     que el usuario existe: un PUT de este nodo borraría clave y setpoints. */
+  int code = httpFirebaseGet(usuarioFirebase + ".json?shallow=true", body);
+  if (code != 200) {
+    Serial.printf("Lectura de /%s falló (HTTP %d). No se reescribe el usuario.\n",
+                  usuarioFirebase.c_str(), code);
+    return true;
+  }
+  body.trim();
+  return body.length() > 0 && body != "null";
 }
 
 void crearPlantillaTanqueFirebase() {
-  Serial.println("Creando nodo tanque en Firebase: " + rutaTanqueBase);
+  Serial.println("Creando nodo tanque en el servidor: " + rutaTanqueBase);
   escribirFirebaseInterno(rutaTanqueBase + "/numero", String(numeroTanque));
   escribirFirebaseInterno(rutaTanqueBase + "/nombre", tanqueId);
   escribirFirebaseInterno(rutaTanqueBase + "/enUso", "1");
@@ -842,12 +896,14 @@ void actualizarRegistroTarjeta() {
 
 bool crearOActualizarNodosFirebase() {
   if (!nodoUsuarioExiste()) {
-    Serial.println("Creando nodo USUARIO en Firebase: " + usuarioFirebase);
-    httpFirebasePut(
+    Serial.println("Creando nodo USUARIO en el servidor: " + usuarioFirebase);
+    /* PATCH crea el usuario si falta y no borra clave, TANQUES ni setpoints. */
+    int code = httpFirebasePatch(
         usuarioFirebase + ".json",
         "{\"configurado\":\"1\",\"conectado\":\"0\"}");
+    Serial.printf("PATCH /%s -> HTTP %d\n", usuarioFirebase.c_str(), code);
   } else {
-    Serial.println("Nodo USUARIO ya existe — no se duplica");
+    Serial.println("Nodo USUARIO ya existe — no se reemplaza");
   }
 
   if (!nodoTanqueExiste()) {
@@ -863,6 +919,13 @@ bool crearOActualizarNodosFirebase() {
   cargarSetupDstFirebase();
   cargarSetupPhFirebase();
   cargarSetupRopFirebase();
+  cargarVolumenFirebase();
+  cargarHomogenizacionFirebase();
+  cargarSetupLuminosidadFirebase();
+  cargarSetupTransparenciaFirebase();
+#if CONTROL_ALIMENTACION_ACTIVO
+  sincronizarAlimentacionDesdeFirebase();
+#endif
   cargarEquipoCalentadorFirebase();
   cargarEquipoHumedificadorFirebase();
   cargarEquipoNanoburbujasFirebase();
@@ -883,13 +946,13 @@ bool finalizarConexionWifi(bool configNueva) {
   actualizarRutas();
 
   if (!wifiOk) {
-    Serial.println("Sin WiFi — no se guarda EEPROM ni Firebase");
+    Serial.println("Sin WiFi — no se guarda EEPROM ni el servidor");
     return false;
   }
 
   publicarDiagnostico(
       "wifi_ok",
-      "WiFi OK " + WiFi.localIP().toString() + " — sincronizando Firebase...");
+      "WiFi OK " + WiFi.localIP().toString() + " — sincronizando servidor...");
 
   if (requiereValidarClaveApp) {
     if (!validarClaveAppHttp(usuarioFirebase, claveAppPendiente)) {
@@ -903,7 +966,7 @@ bool finalizarConexionWifi(bool configNueva) {
   }
 
   if (!iniciarFirebase()) {
-    publicarDiagnostico("error_auth", "Firebase Auth falló — revisa secrets.h");
+    publicarDiagnostico("error_auth", "El servidor no respondió — revisa secrets.h");
     return false;
   }
 
@@ -917,7 +980,7 @@ bool finalizarConexionWifi(bool configNueva) {
     Serial.println("EEPROM guardada tras conexión WiFi exitosa");
   }
 
-  publicarDiagnostico("online", "Tarjeta en línea — nodos Firebase listos");
+  publicarDiagnostico("online", "Tarjeta en línea — nodos del servidor listos");
   publicarHistorico();
   publicarHeartbeat();
   ultimoHeartbeat = millis();
@@ -1076,74 +1139,28 @@ void guardarHistoricoSensor(const String &sensor, float valor) {
   escribirHistoricoFirebaseFloat(path, valor);
 }
 
-void tokenStatusCallback(TokenInfo info) {
-  if (info.status == token_status_ready) {
-    Serial.println("Firebase: token listo");
-    pausaFirebaseHasta = 0;
-  } else if (info.status == token_status_on_request) {
-    Serial.println("Firebase: solicitando token...");
-  } else if (info.status == token_status_error) {
-    Serial.print("Firebase AUTH error: ");
-    Serial.println(info.error.message.c_str());
-
-    String msg = info.error.message.c_str();
-    String textoApp = "Firebase Auth fallo: " + msg;
-    if (msg.indexOf("TOO_MANY_ATTEMPTS") >= 0) {
-      pausaFirebaseHasta = millis() + 900000UL;
-      textoApp = "Demasiados intentos Firebase. Espera 15 min y revisa email/password en secrets.h.";
-    } else {
-      pausaFirebaseHasta = millis() + 120000UL;
-      textoApp = "Auth incorrecto. Crea usuario en Firebase Authentication (email/password).";
-    }
-    publicarDiagnostico("error_auth", textoApp);
-  }
-}
-
 bool iniciarFirebase() {
-  if (millis() < pausaFirebaseHasta) {
-    static unsigned long ultimoAvisoPausa = 0;
-    if (millis() - ultimoAvisoPausa > 30000) {
-      ultimoAvisoPausa = millis();
-      Serial.println("Firebase en pausa (espera antes de reintentar login)...");
-    }
-    return false;
-  }
+  if (millis() < pausaFirebaseHasta) return false;
+  if (WiFi.status() != WL_CONNECTED) return false;
 
-  if (!firebaseBeginHecho) {
-    config.api_key = API_KEY;
-    config.database_url = DATABASE_URL;
-    config.token_status_callback = tokenStatusCallback;
-    auth.user.email = USER_EMAIL;
-    auth.user.password = USER_PASSWORD;
-
-    Serial.println("Conectando Firebase...");
-    Serial.println(String("DB: ") + DATABASE_URL);
+  String body;
+  int code = httpFirebaseGet("salud", body);
+  if (code == 200 && body.indexOf("\"ok\":true") >= 0) {
+    Firebase.marcarListo(true);
+    firebaseOk = true;
+    firebaseBeginHecho = true;
+    Serial.println("Servidor conectado");
+    Serial.println(String("Servidor: ") + DATABASE_URL);
     Serial.println("Usuario app: " + usuarioFirebase);
     Serial.println("Ruta tanque: " + rutaTanqueBase);
-    Serial.println("Auth email: " + String(USER_EMAIL));
-
-    Firebase.begin(&config, &auth);
-    Firebase.reconnectWiFi(true);
-    fbdo.setBSSLBufferSize(4096, 1024);
-    firebaseBeginHecho = true;
+    publicarDiagnostico("servidor_ok", "Servidor conectado. Vinculando tanque " + tanqueId + "...");
+    return true;
   }
 
-  for (int i = 0; i < 20; i++) {
-    if (Firebase.ready()) {
-      firebaseOk = true;
-      Serial.println("Firebase conectado OK");
-      publicarDiagnostico("firebase_ok", "Firebase conectado. Vinculando tanque " + tanqueId + "...");
-      return true;
-    }
-    delay(500);
-  }
-
-  Serial.println("Firebase NO conecto (timeout 10s)");
-  if (fbdo.errorReason().length() > 0) {
-    Serial.print("Detalle: ");
-    Serial.println(fbdo.errorReason());
-  }
-  pausaFirebaseHasta = millis() + 120000UL;
+  Firebase.marcarListo(false);
+  firebaseOk = false;
+  Serial.printf("Servidor no respondio (HTTP %d). Revisa %s\n", code, DATABASE_URL);
+  pausaFirebaseHasta = millis() + 15000UL;
   return false;
 }
 
@@ -1176,6 +1193,16 @@ bool leerFloatFirebase(const String &path, float &out) {
   return isfinite(out);
 }
 
+bool leerTextoFirebase(const String &path, String &out) {
+  out = "";
+  if (!Firebase.ready()) return false;
+  if (!Firebase.RTDB.getString(&fbdo, path.c_str())) return false;
+  if (fbdo.dataType() == "null" || fbdo.dataType().length() == 0) return false;
+  out = fbdo.stringData();
+  out.trim();
+  return out.length() > 0;
+}
+
 /**
  * true  → el nodo existe (out válido o no según rango del caller)
  * false → el nodo NO existe (null) → se puede crear
@@ -1197,7 +1224,7 @@ void cargarSetupTemperaturaFirebase() {
     Serial.printf("setup_temperatura = %.1f°C\n", sp);
     return;
   }
-  Serial.println("setup_temperatura: no en Firebase — EEPROM local");
+  Serial.println("setup_temperatura: no en el servidor — EEPROM local");
 }
 
 /** Lee setpoint PID desde Firebase (app / usuario). */
@@ -1225,7 +1252,7 @@ void cargarSetupHumedadFirebase() {
     Serial.printf("setup_humedad = %.0f%%\n", sp);
     return;
   }
-  Serial.println("setup_humedad: no en Firebase — EEPROM local");
+  Serial.println("setup_humedad: no en el servidor — EEPROM local");
 }
 
 /** Lee setpoint PID humedad desde Firebase (app / usuario). */
@@ -1253,7 +1280,7 @@ void cargarSetupOxigenoFirebase() {
     Serial.printf("setup_oxigeno = %.1f mg/L\n", sp);
     return;
   }
-  Serial.println("setup_oxigeno: no en Firebase — EEPROM local");
+  Serial.println("setup_oxigeno: no en el servidor — EEPROM local");
 }
 
 /** Lee setpoint PID oxígeno desde Firebase (app / usuario). */
@@ -1287,7 +1314,7 @@ void cargarSetupDstFirebase() {
     Serial.printf("setup_DST (desde setup_tds legado) = %.0f ppm\n", sp);
     return;
   }
-  Serial.println("setup_DST: no en Firebase — EEPROM local");
+  Serial.println("setup_DST: no en el servidor — EEPROM local");
 }
 
 void leerSetupDstDesdeFirebase() {
@@ -1319,7 +1346,7 @@ void cargarSetupPhFirebase() {
     Serial.printf("setup_PH (desde setup_ph legado) = %.1f\n", sp);
     return;
   }
-  Serial.println("setup_PH: no en Firebase — EEPROM local");
+  Serial.println("setup_PH: no en el servidor — EEPROM local");
 }
 
 void leerSetupPhDesdeFirebase() {
@@ -1351,8 +1378,396 @@ void cargarSetupRopFirebase() {
     Serial.printf("setup_ORP (desde setup_ROP legado) = %.0f mV\n", sp);
     return;
   }
-  Serial.println("setup_ORP: no en Firebase — EEPROM local");
+  Serial.println("setup_ORP: no en el servidor — EEPROM local");
 }
+
+void cargarVolumenFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float litros = NAN;
+  if (leerFloatFirebase(rutaTanqueBase + "/volumen", litros) &&
+      litros >= 1.0f && litros <= 100000.0f) {
+    EepromControl::aplicarVolumen(litros);
+    Serial.printf("volumen = %.0f L\n", litros);
+    return;
+  }
+  Serial.println("volumen: no en el servidor — EEPROM local");
+}
+
+void leerVolumenDesdeFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float litros = NAN;
+  if (!leerFloatFirebase(rutaTanqueBase + "/volumen", litros)) return;
+  if (litros < 1.0f || litros > 100000.0f) return;
+  if (fabsf(litros - EepromControl::volumenObjetivo()) > 0.5f) {
+    EepromControl::aplicarVolumen(litros);
+    Serial.printf("[pH] volumen → %.0f L (EEPROM)\n", litros);
+  }
+}
+
+void cargarHomogenizacionFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float segundos = NAN;
+  if (leerFloatFirebase(rutaTanqueBase + "/setup_homogenizacion", segundos) &&
+      segundos >= 30.0f && segundos <= 7200.0f) {
+    EepromControl::aplicarHomogenizacion(segundos);
+    Serial.printf("setup_homogenizacion = %.0f s\n", segundos);
+    return;
+  }
+  Serial.println("setup_homogenizacion: no en el servidor — EEPROM local");
+}
+
+void leerHomogenizacionDesdeFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float segundos = NAN;
+  if (!leerFloatFirebase(rutaTanqueBase + "/setup_homogenizacion", segundos)) return;
+  if (segundos < 30.0f || segundos > 7200.0f) return;
+  if (fabsf(segundos - EepromControl::homogenizacionObjetivo()) > 0.5f) {
+    EepromControl::aplicarHomogenizacion(segundos);
+    Serial.printf("[pH] setup_homogenizacion → %.0f s (EEPROM)\n", segundos);
+  }
+}
+
+void cargarSetupLuminosidadFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float sp = NAN;
+  if (leerFloatFirebase(rutaTanqueBase + "/setup_luminosidad", sp) &&
+      sp >= 0.0f && sp <= 100.0f) {
+    EepromControl::aplicarSetpointLuminosidad(sp);
+    Serial.printf("setup_luminosidad = %.0f %%\n", sp);
+    return;
+  }
+  Serial.println("setup_luminosidad: no en el servidor — EEPROM local");
+}
+
+void leerSetupLuminosidadDesdeFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float sp = NAN;
+  if (!leerFloatFirebase(rutaTanqueBase + "/setup_luminosidad", sp)) return;
+  if (sp < 0.0f || sp > 100.0f) return;
+  if (fabsf(sp - EepromControl::luminosidadObjetivo()) > 0.5f) {
+    EepromControl::aplicarSetpointLuminosidad(sp);
+    Serial.printf("[LUX] setup_luminosidad → %.0f %% (EEPROM)\n", sp);
+  }
+}
+
+/** setup_transparencia se guarda para operar sin red. No hay pin de sonda aún. */
+void cargarSetupTransparenciaFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float sp = NAN;
+  if (leerFloatFirebase(rutaTanqueBase + "/setup_transparencia", sp) &&
+      sp >= 0.0f && sp <= 100.0f) {
+    EepromControl::aplicarSetpointTransparencia(sp);
+    Serial.printf("setup_transparencia = %.0f %%\n", sp);
+    return;
+  }
+  Serial.println("setup_transparencia: no en el servidor — EEPROM local");
+}
+
+void leerSetupTransparenciaDesdeFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
+  float sp = NAN;
+  if (!leerFloatFirebase(rutaTanqueBase + "/setup_transparencia", sp)) return;
+  if (sp < 0.0f || sp > 100.0f) return;
+  if (fabsf(sp - EepromControl::transparenciaObjetivo()) > 0.5f) {
+    EepromControl::aplicarSetpointTransparencia(sp);
+    Serial.printf("[TR] setup_transparencia → %.0f %% (EEPROM)\n", sp);
+  }
+}
+
+#if CONTROL_ALIMENTACION_ACTIVO
+float ultimoNumeroDeObjeto(const String &payload) {
+  float ultimo = NAN;
+  String mejorClave;
+  int i = 0;
+  while (i < (int)payload.length()) {
+    int abre = payload.indexOf('"', i);
+    if (abre < 0) break;
+    int cierra = payload.indexOf('"', abre + 1);
+    if (cierra < 0) break;
+    String clave = payload.substring(abre + 1, cierra);
+    int dosPuntos = payload.indexOf(':', cierra);
+    if (dosPuntos < 0) break;
+    int j = dosPuntos + 1;
+    while (j < (int)payload.length() &&
+           (payload[j] == ' ' || payload[j] == '\n' || payload[j] == '\r')) {
+      j++;
+    }
+    String texto;
+    int siguiente = j;
+    if (j < (int)payload.length() && payload[j] == '"') {
+      int fin = payload.indexOf('"', j + 1);
+      if (fin < 0) break;
+      texto = payload.substring(j + 1, fin);
+      siguiente = fin + 1;
+    } else {
+      int k = j;
+      while (k < (int)payload.length()) {
+        char c = payload[k];
+        if ((c >= '0' && c <= '9') || c == '-' || c == '.' || c == '+') {
+          k++;
+          continue;
+        }
+        break;
+      }
+      texto = payload.substring(j, k);
+      siguiente = k;
+    }
+    bool esCero = texto == "0" || texto == "0.0" || texto == "0.00";
+    float n = texto.toFloat();
+    if (texto.length() > 0 && (esCero || n != 0.0f) && isfinite(n) &&
+        (mejorClave.length() == 0 || clave >= mejorClave)) {
+      mejorClave = clave;
+      ultimo = n;
+    }
+    i = siguiente;
+  }
+  return ultimo;
+}
+
+bool leerNumeroCultivo(const String &path, float &out) {
+  out = NAN;
+  if (!Firebase.ready()) return false;
+  if (!Firebase.RTDB.get(&fbdo, path.c_str())) return false;
+  String tipo = fbdo.dataType();
+  if (tipo == "null" || tipo.length() == 0) return false;
+  if (tipo == "float" || tipo == "double") {
+    out = fbdo.floatData();
+  } else if (tipo == "int") {
+    out = (float)fbdo.intData();
+    if (out == 0.0f) {
+      float comoFloat = fbdo.floatData();
+      if (isfinite(comoFloat) && comoFloat != 0.0f) out = comoFloat;
+    }
+  } else {
+    String texto = tipo == "string" ? fbdo.stringData() : fbdo.payload();
+    texto.trim();
+    if (texto.startsWith("{")) {
+      out = ultimoNumeroDeObjeto(texto);
+    } else if (texto.startsWith("\"") && texto.endsWith("\"") && texto.length() >= 2) {
+      out = texto.substring(1, texto.length() - 1).toFloat();
+    } else {
+      out = texto.toFloat();
+    }
+  }
+  if (!isfinite(out)) {
+    String payload = fbdo.payload();
+    payload.trim();
+    if (payload.startsWith("{")) out = ultimoNumeroDeObjeto(payload);
+    else if (payload.length() > 0) out = payload.toFloat();
+  }
+  return isfinite(out);
+}
+
+/** 1, true o "1". La fecha|semana|peces ya no dispara la prueba. */
+bool pruebaAlimentacionEsUno() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return false;
+  String path = rutaTanqueBase + "/prueba_alimentacion";
+  if (!Firebase.RTDB.get(&fbdo, path.c_str())) return false;
+  String tipo = fbdo.dataType();
+  if (tipo == "null" || tipo.length() == 0) return false;
+  if (tipo == "boolean") return fbdo.boolData();
+  if (tipo == "int") return fbdo.intData() == 1;
+  if (tipo == "float" || tipo == "double") {
+    float valor = fbdo.floatData();
+    return valor > 0.5f && valor < 1.5f;
+  }
+  String texto = tipo == "string" ? fbdo.stringData() : fbdo.payload();
+  texto.trim();
+  texto.replace("\"", "");
+  return texto == "1";
+}
+
+void leerCultivoAlimentacionDesdeFirebase() {
+  String especieTxt;
+  if (leerTextoFirebase(rutaTanqueBase + "/especie", especieTxt)) {
+    ControlAlimentacion::setEspecieTexto(especieTxt);
+  }
+
+  float semanas = NAN;
+  if (!leerNumeroCultivo(rutaTanqueBase + "/produccion/semanas", semanas)) {
+    leerNumeroCultivo(rutaTanqueBase + "/semanas", semanas);
+  }
+  if (isfinite(semanas)) {
+    int semana = (int)(semanas + (semanas >= 0.0f ? 0.5f : -0.5f));
+    ControlAlimentacion::setSemana(semana);
+  }
+
+  float peces = NAN;
+  if (!leerNumeroCultivo(rutaTanqueBase + "/produccion/peces", peces)) {
+    leerNumeroCultivo(rutaTanqueBase + "/peces", peces);
+  }
+  if (isfinite(peces)) {
+    int nPeces = (int)(peces + (peces >= 0.0f ? 0.5f : -0.5f));
+    ControlAlimentacion::setPeces(nPeces);
+  }
+}
+
+void cargarFactorAlimentacionFirebase(const char *id) {
+  String path = "/" + usuarioFirebase + "/PARAMETROS/factorAlimento/" + id;
+  FirebaseJson json;
+  if (!Firebase.RTDB.getJSON(&fbdo, path.c_str(), &json)) {
+    Serial.printf("[ALIM] factor %s: no en el servidor — porcentajes de fábrica\n", id);
+    ControlAlimentacion::aplicarFactorFabrica();
+    return;
+  }
+
+  float desde[16];
+  float hasta[16];
+  float pct[16];
+  int n = 0;
+  for (int i = 0; i < 16; i++) {
+    FirebaseJsonData dDesde;
+    FirebaseJsonData dHasta;
+    FirebaseJsonData dPct;
+    String base = String("filas/") + String(i);
+    if (!(json.get(dDesde, base + "/desde") && dDesde.success)) continue;
+    if (!(json.get(dHasta, base + "/hasta") && dHasta.success)) continue;
+    if (!(json.get(dPct, base + "/porcentaje") && dPct.success)) continue;
+    float a = dDesde.floatValue;
+    float b = dHasta.floatValue;
+    float p = dPct.floatValue;
+    if (!isfinite(a) || !isfinite(b) || !isfinite(p)) continue;
+    if (b < a || p < 0.0f) continue;
+    desde[n] = a;
+    hasta[n] = b;
+    pct[n] = p;
+    n++;
+  }
+
+  FirebaseJsonData menor;
+  FirebaseJsonData mayor;
+  FirebaseJsonData fp;
+  bool tieneFuera = json.get(menor, "fuera/menorQue") && menor.success &&
+                    json.get(mayor, "fuera/mayorQue") && mayor.success &&
+                    json.get(fp, "fuera/porcentaje") && fp.success;
+  if (n == 0) {
+    ControlAlimentacion::aplicarFactorFabrica();
+    Serial.printf("[ALIM] factor %s vacío — porcentajes de fábrica\n", id);
+    return;
+  }
+  ControlAlimentacion::fijarFactor(
+      desde, hasta, pct, n, tieneFuera, tieneFuera ? menor.floatValue : 15.0f,
+      tieneFuera ? mayor.floatValue : 32.0f, tieneFuera ? fp.floatValue : 0.0f);
+  Serial.printf("[ALIM] factor %s: %d rangos\n", id, n);
+}
+
+void cargarTablasAlimentacionFirebase(bool forzar) {
+  const char *id = ControlAlimentacion::especieId();
+  if (id[0] == '\0') return;
+  if (!forzar && !ControlAlimentacion::tocaConsultarTabla(60000UL)) return;
+
+  String path = "/" + usuarioFirebase + "/PARAMETROS/tablaConversion/" + id;
+  FirebaseJson json;
+  bool ok = Firebase.RTDB.getJSON(&fbdo, path.c_str(), &json);
+  ControlAlimentacion::marcarTablaConsultada();
+  cargarFactorAlimentacionFirebase(id);
+  if (!ok) {
+    Serial.printf("[ALIM] tabla %s: no en el servidor — EEPROM local\n", id);
+    if (!ControlAlimentacion::semanalLista()) {
+      ControlAlimentacion::aplicarTablaFabrica();
+    }
+    return;
+  }
+
+  float gramos[30];
+  float semanales[30];
+  uint8_t freq[30];
+  int llenas = 0;
+  for (int s = 1; s <= 30; s++) {
+    FirebaseJsonData dato;
+    FirebaseJsonData datoSem;
+    String clave = String(s);
+    float g = 0.0f;
+    float sem = 0.0f;
+    String rutaDiario = clave + "/alimentoDiarioG";
+    String rutaSemanal = clave + "/alimentoSemanalG";
+    String rutaFrecuencia = clave + "/frecuenciaAlimentacion";
+    bool tieneDiario = json.get(dato, rutaDiario) && dato.success;
+    bool tieneSemanal = json.get(datoSem, rutaSemanal) && datoSem.success;
+    if (tieneDiario) {
+      g = dato.floatValue;
+    } else if (tieneSemanal) {
+      g = datoSem.floatValue / 7.0f;
+    }
+    if (tieneSemanal) {
+      sem = datoSem.floatValue;
+    } else if (g > 0.0f) {
+      sem = g * 7.0f;
+    }
+    int f = 0;
+    if (json.get(dato, rutaFrecuencia) && dato.success) {
+      f = dato.intValue;
+      if (f == 0 && dato.floatValue > 0.0f) f = (int)(dato.floatValue + 0.5f);
+    }
+    if (!isfinite(g) || g < 0.0f) g = 0.0f;
+    if (g > 10000.0f) g = 10000.0f;
+    if (!isfinite(sem) || sem < 0.0f) sem = 0.0f;
+    if (sem > 100000.0f) sem = 100000.0f;
+    if (f < 0) f = 0;
+    if (f > 30) f = 30;
+    if (g > 0.0f || sem > 0.0f || f > 0) llenas++;
+    gramos[s - 1] = g;
+    semanales[s - 1] = sem;
+    freq[s - 1] = (uint8_t)f;
+  }
+
+  if (llenas == 0) {
+    Serial.printf("[ALIM] tabla %s vacía — EEPROM local\n", id);
+    if (!ControlAlimentacion::semanalLista()) {
+      ControlAlimentacion::aplicarTablaFabrica();
+    }
+    return;
+  }
+  ControlAlimentacion::reemplazarTabla(gramos, freq, semanales);
+  Serial.printf("[ALIM] tabla %s guardada en EEPROM (%d semanas)\n", id, llenas);
+}
+
+void sincronizarAlimentacionDesdeFirebase() {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0 ||
+      usuarioFirebase.length() == 0) {
+    return;
+  }
+
+  float gv = NAN;
+  if (leerFloatFirebase(rutaTanqueBase + "/setup_gramos_vuelta", gv)) {
+    ControlAlimentacion::setGramosVuelta(gv);
+  }
+  float vs = NAN;
+  if (leerFloatFirebase(rutaTanqueBase + "/setup_vueltas_segundo", vs)) {
+    ControlAlimentacion::setVueltasSegundo(vs);
+  }
+
+  leerCultivoAlimentacionDesdeFirebase();
+
+  if (pruebaAlimentacionEsUno()) {
+    if (!ControlAlimentacion::semanalLista()) {
+      ControlAlimentacion::aplicarTablaFabrica();
+    }
+    cargarTablasAlimentacionFirebase(true);
+    String resultado;
+    const bool atendida = ControlAlimentacion::ejecutarPrueba(resultado);
+    if (ControlAlimentacion::acPulsoSigue()) {
+      escribirFirebaseInterno(rutaTanqueBase + "/prueba_alimentacion", "0");
+      Serial.printf("[ALIM] prueba GPIO23 ON %s\n", resultado.c_str());
+    } else if (atendida) {
+      escribirFirebaseInterno(rutaTanqueBase + "/prueba_alimentacion", "0");
+      Serial.printf("[ALIM] prueba sin pulso: %s\n", resultado.c_str());
+    } else {
+      Serial.println("[ALIM] prueba=1, falta la tabla; se reintenta");
+    }
+  } else {
+    cargarTablasAlimentacionFirebase(false);
+  }
+
+  static bool resultadoBorrado = false;
+  if (!resultadoBorrado) {
+    String pathRes = rutaTanqueBase + "/prueba_alimentacion_resultado";
+    if (Firebase.RTDB.deleteNode(&fbdo, pathRes.c_str())) {
+      resultadoBorrado = true;
+    }
+  }
+}
+#endif
 
 void leerSetupRopDesdeFirebase() {
   if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
@@ -1382,7 +1797,7 @@ void cargarEquipoHumedificadorFirebase() {
 #if CONTROL_PID_HUMEDAD_ACTIVO
   ControlPidHum::setActivo(false);
 #endif
-  Serial.println("equipos/humedificador: no en Firebase — apagado local");
+  Serial.println("equipos/humedificador: no en el servidor — apagado local");
 }
 
 /** Lee equipos/nanoburbujas (solo lectura). */
@@ -1400,7 +1815,7 @@ void cargarEquipoNanoburbujasFirebase() {
 #if CONTROL_PID_OXIGENO_ACTIVO
   ControlPidO2::setActivo(false);
 #endif
-  Serial.println("equipos/nanoburbujas: no en Firebase — apagado local");
+  Serial.println("equipos/nanoburbujas: no en el servidor — apagado local");
 }
 
 /** Lee equipos/calentador (solo lectura). */
@@ -1418,7 +1833,7 @@ void cargarEquipoCalentadorFirebase() {
 #if CONTROL_PID_TEMP_ACTIVO
   ControlPidTemp::setActivo(false);
 #endif
-  Serial.println("equipos/calentador: no en Firebase — apagado local");
+  Serial.println("equipos/calentador: no en el servidor — apagado local");
 }
 
 /** Lee equipos/recirculador (solo lectura). */
@@ -1436,20 +1851,22 @@ void cargarEquipoRecirculadorFirebase() {
 #if CONTROL_PID_DST_ACTIVO
   ControlPidDst::setActivo(false);
 #endif
-  Serial.println("equipos/recirculador: no en Firebase — apagado local");
+  Serial.println("equipos/recirculador: no en el servidor — apagado local");
 }
 
 bool nodoTanqueExiste() {
-  if (!Firebase.ready()) return false;
+  if (!Firebase.ready()) return true;
   Serial.println("Buscando nodo: " + rutaTanqueBase);
-  if (Firebase.RTDB.get(&fbdo, rutaTanqueBase.c_str())) {
+  /* Solo /nombre: leer el tanque entero baja el histórico y un fallo
+     no debe tratarse como tanque inexistente. */
+  if (Firebase.RTDB.get(&fbdo, (rutaTanqueBase + "/nombre").c_str())) {
     bool existe = fbdo.dataType() != "null" && fbdo.dataType().length() > 0;
     Serial.println(existe ? "Nodo encontrado" : "Nodo vacio/null");
     return existe;
   }
-  Serial.print("Error leyendo nodo: ");
+  Serial.print("Error leyendo nodo (no se reescribe el tanque): ");
   Serial.println(fbdo.errorReason());
-  return false;
+  return true;
 }
 
 String macTarjeta() {
@@ -1477,7 +1894,7 @@ void marcarDesconectadoFirebase() {
   if (!Firebase.ready()) return;
 
   escribirFirebaseInterno(rutaTanqueBase + "/conectado", "0");
-  Serial.println("Firebase → conectado=0 (sin señal)");
+  Serial.println("Servidor → conectado=0 (sin señal)");
 }
 
 void publicarHeartbeat() {
@@ -1504,7 +1921,7 @@ void heartbeat() {
 
 bool vincularTarjetaANodo() {
   if (!nodoTanqueExiste()) {
-    Serial.println("ERROR: el nodo no existe en Firebase.");
+    Serial.println("ERROR: el nodo no existe en el servidor.");
     Serial.println("La app debe crear " + rutaTanqueBase + " primero.");
     Serial.println("Ve a Configuración → número de tanques.");
     return false;
@@ -1531,6 +1948,10 @@ bool vincularTarjetaANodo() {
 }
 
 // ==================== SALIDAS AC (PCF8574 + GPIO) ====================
+// Las 8 salidas están ocupadas. No hay reserva. Apagado → OFF.
+// 1 Calefactor GPIO13, 2 Nanoburbujas GPIO14, 3 Recirculacion GPIO18,
+// 4 Recambio GPIO19, 5 Alarma P1, 6 Alimentacion GPIO23,
+// 7 Ph Alcalino P2, 8 Ph Acido P3.
 bool equipoDebeEncender(const String &estadoRaw) {
   String estado = estadoRaw;
   estado.trim();
@@ -1565,23 +1986,219 @@ bool leerEquipoFirebase(const char *nombre, bool &encender) {
   return true;
 }
 
+/** true solo si el nodo es exactamente true/1. false, null o ausente = deshabilitada. */
+bool leerAlarmaSensor(const char *nombre) {
+  if (!Firebase.ready() || rutaTanqueBase.length() == 0) return false;
+  String path = rutaTanqueBase + "/alarmaSensores/" + nombre;
+  if (!Firebase.RTDB.get(&fbdo, path.c_str())) return false;
+
+  String texto = fbdo.payload();
+  texto.trim();
+  texto.replace("\"", "");
+  texto.toLowerCase();
+  return texto == "true" || texto == "1" || texto == "habilitada" ||
+         texto == "on";
+}
+
+/** 0 = por debajo, 1 = por encima, 2 = ambos lados. */
+bool lecturaFueraDeBanda_(float lectura, float setpoint, float histeresisPct,
+                          uint8_t sentido) {
+  const float fraccion = histeresisPct / 100.0f;
+  const float bajo = setpoint * (1.0f - fraccion);
+  const float alto = setpoint * (1.0f + fraccion);
+  if (sentido == 0) return lectura < bajo;
+  if (sentido == 1) return lectura > alto;
+  return lectura < bajo || lectura > alto;
+}
+
+/**
+ * Histéresis y sentido guardados en alarmaBanda/{sensor}.
+ * Si el usuario no los cambió, valen los de la tabla.
+ */
+void bandaAlarma_(const char *sensor, float histDef, uint8_t sentDef,
+                  float &hist, uint8_t &sent) {
+  struct Slot {
+    const char *sensor;
+    float hist;
+    uint8_t sent;
+    unsigned long ms;
+    bool lista;
+  };
+  static Slot cache[8] = {};
+  Slot *libre = nullptr;
+  for (uint8_t i = 0; i < 8; i++) {
+    if (cache[i].sensor == nullptr && libre == nullptr) libre = &cache[i];
+    if (cache[i].sensor != nullptr && strcmp(cache[i].sensor, sensor) == 0) {
+      if (cache[i].lista && millis() - cache[i].ms < 20000UL) {
+        hist = cache[i].hist;
+        sent = cache[i].sent;
+        return;
+      }
+      libre = &cache[i];
+      break;
+    }
+  }
+  hist = histDef;
+  sent = sentDef;
+  float leida = NAN;
+  if (leerFloatFirebase(rutaTanqueBase + "/alarmaBanda/" + sensor + "/histeresis",
+                        leida) &&
+      leida >= 0.0f && leida <= 100.0f) {
+    hist = leida;
+  }
+  String texto;
+  if (leerTextoFirebase(rutaTanqueBase + "/alarmaBanda/" + sensor + "/sentido",
+                        texto)) {
+    texto.toLowerCase();
+    if (texto == "menor") sent = 0;
+    else if (texto == "mayor") sent = 1;
+    else if (texto == "ambos") sent = 2;
+  }
+  if (libre != nullptr) {
+    libre->sensor = sensor;
+    libre->hist = hist;
+    libre->sent = sent;
+    libre->ms = millis();
+    libre->lista = true;
+  }
+}
+
+/** Lectura ya publicada en la raíz del tanque. No usa la sonda local. */
+bool publicado_(const char *clave, float &valor) {
+  valor = NAN;
+  if (rutaTanqueBase.length() == 0) return false;
+  if (!leerFloatFirebase(rutaTanqueBase + "/" + clave, valor)) return false;
+  return isfinite(valor);
+}
+
+bool publicadoUno_(const char *principal, const char *legado, float &valor) {
+  if (publicado_(principal, valor)) return true;
+  if (legado != nullptr && publicado_(legado, valor)) return true;
+  return false;
+}
+
+void setupPublicado_(const char *principal, const char *legado, float minV,
+                     float maxV, float &sp) {
+  float leido = NAN;
+  if (publicadoUno_(principal, legado, leido) && leido >= minV && leido <= maxV) {
+    sp = leido;
+  }
+}
+
+/**
+ * P1 (bit 1, pin 5) suena si una variable habilitada queda fuera de su banda.
+ * No mira el interruptor equipos/alarma.
+ * Todas las filas usan el valor publicado y su setup.
+ * La dosificación de pH no sale de aquí.
+ */
+bool alarmaSensorDisparada(const char *&motivo) {
+  motivo = "ninguna";
+  float hist = 0.0f;
+  uint8_t sent = 0;
+
+  if (leerAlarmaSensor("oxigeno")) {
+    float v = NAN;
+    publicado_("oxigeno", v);
+    float sp = ControlPidO2::setpoint();
+    setupPublicado_("setup_oxigeno", nullptr, 3.0f, 15.0f, sp);
+    bandaAlarma_("oxigeno", 5.0f, 0, hist, sent);
+    if (v > 0.0f && SensorOxigeno::valorValido(v) &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "oxigeno";
+      return true;
+    }
+  }
+  if (leerAlarmaSensor("tds")) {
+    float v = NAN;
+    publicadoUno_("tds", "dst", v);
+    float sp = ControlPidDst::setpoint();
+    setupPublicado_("setup_DST", "setup_tds", 0.0f, 2000.0f, sp);
+    bandaAlarma_("tds", 10.0f, 1, hist, sent);
+    if (v > 0.0f && SensorTds::valorValido(v) &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "DST";
+      return true;
+    }
+  }
+  if (leerAlarmaSensor("ph")) {
+    float v = NAN;
+    publicadoUno_("ph", nullptr, v);
+    float sp = ControlPidPh::setpoint();
+    setupPublicado_("setup_PH", "setup_ph", 5.0f, 9.0f, sp);
+    bandaAlarma_("ph", 5.0f, 2, hist, sent);
+    if (v > 0.0f && SensorPh::valorValido(v) &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "pH";
+      return true;
+    }
+  }
+  if (leerAlarmaSensor("orp")) {
+    float v = NAN;
+    publicadoUno_("orp", "rop", v);
+    float sp = ControlPidRop::setpoint();
+    setupPublicado_("setup_ORP", "setup_ROP", 0.0f, 2000.0f, sp);
+    bandaAlarma_("orp", 10.0f, 2, hist, sent);
+    if (v > 0.0f && SensorRop::valorValido(v) &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "ORP";
+      return true;
+    }
+  }
+  if (leerAlarmaSensor("luminosidad")) {
+    float v = NAN;
+    publicado_("luminosidad", v);
+    float sp = EepromControl::luminosidadObjetivo();
+    setupPublicado_("setup_luminosidad", nullptr, 0.0f, 100.0f, sp);
+    bandaAlarma_("luminosidad", 10.0f, 0, hist, sent);
+    if (SensorLuminosidad::valorValido(v) &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "luminosidad";
+      return true;
+    }
+  }
+  if (leerAlarmaSensor("temperatura")) {
+    float v = NAN;
+    publicado_("temperatura", v);
+    float sp = ControlPidTemp::setpoint();
+    setupPublicado_("setup_temperatura", nullptr, 5.0f, 45.0f, sp);
+    bandaAlarma_("temperatura", 10.0f, 2, hist, sent);
+    if (SensorDs18b20::valorValido(v) &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "temperatura";
+      return true;
+    }
+  }
+  if (leerAlarmaSensor("turbidez")) {
+    float v = NAN;
+    publicado_("turbidez", v);
+    float sp = EepromControl::transparenciaObjetivo();
+    setupPublicado_("setup_transparencia", nullptr, 0.0f, 100.0f, sp);
+    bandaAlarma_("turbidez", 10.0f, 1, hist, sent);
+    if (isfinite(v) && v >= 0.0f && v <= 100.0f &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "turbidez";
+      return true;
+    }
+  }
+  if (leerAlarmaSensor("humedad")) {
+    float v = NAN;
+    publicado_("humedad", v);
+    float sp = ControlPidHum::setpoint();
+    setupPublicado_("setup_humedad", nullptr, 10.0f, 99.0f, sp);
+    bandaAlarma_("humedad", 10.0f, 0, hist, sent);
+    if (SensorDht21::valorValidoHum(v) &&
+        lecturaFueraDeBanda_(v, sp, hist, sent)) {
+      motivo = "humedad";
+      return true;
+    }
+  }
+  return false;
+}
+
 void aplicarEquiposDesdeFirebase() {
   if (!Firebase.ready() || rutaTanqueBase.length() == 0) return;
 
   bool encender = false;
-
-  // GPIO ON/OFF directo — si el nodo falta, fuerza apagado
-  const char *gpioEquipos[] = {
-      "correctorPh", "alimentador", "iluminacion", "disponible",
-  };
-  for (size_t i = 0; i < sizeof(gpioEquipos) / sizeof(gpioEquipos[0]); i++) {
-    const char *nombre = gpioEquipos[i];
-    if (leerEquipoFirebase(nombre, encender)) {
-      salidasAc.aplicarEquipo(nombre, encender);
-    } else {
-      salidasAc.aplicarEquipo(nombre, false);
-    }
-  }
 
 #if CONTROL_PID_TEMP_ACTIVO
   // Solo se enciende el TRIAC si Firebase dice explícitamente "encendido"
@@ -1598,33 +2215,16 @@ void aplicarEquiposDesdeFirebase() {
   }
 #endif
 
-#if CONTROL_PID_HUMEDAD_ACTIVO
-  // Humidificador GPIO23 — independiente de nanoburbujas GPIO14
-  bool humEnc = false;
-  bool humOk = false;
-  bool humOn = false;
-  if (leerEquipoFirebase("humedificador", humOn)) {
-    humOk = true;
-    if (humOn) humEnc = true;
+  const char *motivo = "ninguna";
+  const bool sonar = alarmaSensorDisparada(motivo);
+  salidasAc.aplicarEquipo("alarma", sonar);
+  static bool ultimoSonar = false;
+  static String ultimoMotivo;
+  if (sonar != ultimoSonar || ultimoMotivo != motivo) {
+    ultimoSonar = sonar;
+    ultimoMotivo = motivo;
+    Serial.printf("[ALARMA] P1 %s (%s)\n", sonar ? "ON" : "OFF", motivo);
   }
-  bool resOn = false;
-  if (leerEquipoFirebase("reserva", resOn)) {
-    humOk = true;
-    if (resOn) humEnc = true;
-  }
-  ControlPidHum::setActivo(humOk && humEnc);
-#else
-  if (leerEquipoFirebase("humedificador", encender)) {
-    salidasAc.aplicarEquipo("humedificador", encender);
-  } else {
-    salidasAc.aplicarEquipo("humedificador", false);
-  }
-  if (leerEquipoFirebase("reserva", encender)) {
-    salidasAc.aplicarEquipo("reserva", encender);
-  } else {
-    salidasAc.aplicarEquipo("reserva", false);
-  }
-#endif
 
 #if CONTROL_PID_OXIGENO_ACTIVO
   bool nanoOn = false;
@@ -1641,10 +2241,54 @@ void aplicarEquiposDesdeFirebase() {
   }
 #endif
 
-#if CONTROL_PID_DST_ACTIVO
+#if CONTROL_PID_PH_ACTIVO
+  bool acidoOn = false;
+  bool alcaliOn = false;
+  if (!leerEquipoFirebase("phAcido", acidoOn) &&
+      !leerEquipoFirebase("dosificadorAcido", acidoOn)) {
+    acidoOn = false;
+  }
+  if (!leerEquipoFirebase("phAlcalino", alcaliOn) &&
+      !leerEquipoFirebase("dosificadorAlcalino", alcaliOn)) {
+    alcaliOn = false;
+  }
+  ControlPidPh::setAcidoActivo(acidoOn);
+  ControlPidPh::setAlcaliActivo(alcaliOn);
+#endif
+
+#if CONTROL_PID_LUX_ACTIVO
+  bool luxOn = false;
+  if (leerEquipoFirebase("luz", luxOn) || leerEquipoFirebase("iluminacion", luxOn)) {
+    ControlPidLux::setActivo(luxOn);
+  } else {
+    ControlPidLux::setActivo(false);
+  }
+#endif
+
+#if CONTROL_PID_ROP_ACTIVO
   bool recircOn = false;
-  if (leerEquipoFirebase("recirculador", recircOn)) {
-    ControlPidDst::setActivo(recircOn);
+  if (leerEquipoFirebase("recirculacion", recircOn)) {
+    ControlPidRop::setActivo(recircOn);
+  } else {
+    ControlPidRop::setActivo(false);
+  }
+#endif
+
+#if CONTROL_ALIMENTACION_ACTIVO
+  bool alimentadorOn = false;
+  if (leerEquipoFirebase("alimentacion", alimentadorOn) ||
+      leerEquipoFirebase("alimentador", alimentadorOn)) {
+    ControlAlimentacion::setActivo(alimentadorOn);
+  } else {
+    ControlAlimentacion::setActivo(false);
+  }
+#endif
+
+#if CONTROL_PID_DST_ACTIVO
+  bool recambioOn = false;
+  if (leerEquipoFirebase("recambio", recambioOn) ||
+      leerEquipoFirebase("recirculador", recambioOn)) {
+    ControlPidDst::setActivo(recambioOn);
   } else {
     ControlPidDst::setActivo(false);
   }
@@ -1677,7 +2321,7 @@ void iniciarSalidasAc() {
 #endif
 #if CONTROL_PID_DST_ACTIVO
 #if !MODO_PRUEBA_SALIDAS
-  SensorTds::iniciar();
+  SensorTds::iniciar();  // TDS Meter V1, pin A GPIO35
   ControlPidDst::iniciar();
 #endif
 #endif
@@ -1685,6 +2329,16 @@ void iniciarSalidasAc() {
 #if !MODO_PRUEBA_SALIDAS
   SensorRop::iniciar();
   ControlPidRop::iniciar();
+#endif
+#endif
+#if CONTROL_PID_PH_ACTIVO
+#if !MODO_PRUEBA_SALIDAS
+  ControlPidPh::iniciar();
+#endif
+#endif
+#if CONTROL_PID_LUX_ACTIVO
+#if !MODO_PRUEBA_SALIDAS
+  ControlPidLux::iniciar();
 #endif
 #endif
   actualizarLedsEstado();
@@ -1698,13 +2352,45 @@ void iniciarSalidasAc() {
 }
 
 /**
- * Indicadores PCF8575 (P1-P3 siempre OFF en operación):
+ * P1 Alimentacion, P2 Ph Alcalino, P3 Ph Acido.
+ * Indicadores PCF8575:
  *   P10 ON → WiFi del campo conectado
  *   P12 ON → esperando RED/clave/tanque (portal o sin Firebase)
  *   P11 ON → enviando datos (Firebase + sensores OK)
  */
+static unsigned long acPulsoFinMs = 0;
+
+void ControlAlimentacion::acMarcarFinPulso(unsigned long finMs) {
+  acPulsoFinMs = finMs;
+}
+
+bool ControlAlimentacion::acPulsoSigue() {
+  if (acPulsoFinMs == 0) return false;
+  if ((long)(millis() - acPulsoFinMs) >= 0) {
+    acPulsoFinMs = 0;
+    return false;
+  }
+  return true;
+}
+
+void ControlAlimentacion::acEscribirAlimentacionP1(bool encender) {
+  salidasAc.escribirAlimentacion(encender);
+}
+
+void afirmarAlimentacionSiHayPulso() {
+#if CONTROL_ALIMENTACION_ACTIVO
+  if (ControlAlimentacion::acPulsoSigue() || ControlAlimentacion::enPulso() ||
+      ControlAlimentacion::salidaEncendida()) {
+    ControlAlimentacion::acEscribirAlimentacionP1(true);
+  }
+#endif
+}
+
 void actualizarLedsEstado() {
-  if (!salidasAc.pcfOk()) return;
+  if (!salidasAc.pcfOk()) {
+    afirmarAlimentacionSiHayPulso();
+    return;
+  }
 
   bool wifiOn = (WiFi.status() == WL_CONNECTED) && wifiOk && !portalActivo;
   bool esperaOn = portalActivo ||
@@ -1721,8 +2407,16 @@ void actualizarLedsEstado() {
 #else
   const bool indicadorHum = false;
 #endif
-
-  salidasAc.actualizarLedsIndicadores(wifiOn, datosOn, esperaOn, indicadorHum);
+#if CONTROL_PID_PH_ACTIVO
+  const bool acidoPh = ControlPidPh::salidaAcido();
+  const bool alcalinoPh = ControlPidPh::salidaAlcali();
+#else
+  const bool acidoPh = false;
+  const bool alcalinoPh = false;
+#endif
+  salidasAc.actualizarLedsIndicadores(wifiOn, datosOn, esperaOn, indicadorHum,
+                                      acidoPh, alcalinoPh);
+  afirmarAlimentacionSiHayPulso();
 }
 
 /**
@@ -1745,7 +2439,7 @@ void procedimientoModoPrueba() {
   rutinaPruebaLedsSalidas();
 }
 
-// ==================== SENSORES (DHT21 GPIO05, DS18B20 GPIO04; resto pendiente) ====================
+// ==================== SENSORES (LDR GPIO39 publica /luminosidad cada 5 s, TDS Meter V1 pin A GPIO35, DHT21 GPIO05, DS18B20 GPIO04) ====================
 float leerTemperatura() {
   if (SensorDs18b20::procedimientoLeer()) {
     return SensorDs18b20::temperaturaAgua();
@@ -1770,21 +2464,29 @@ float leerPh() {
   return NAN;
 }
 
-float leerTds() {
+float leerTds() {  // TDS Meter V1, pin A en GPIO35
   if (SensorTds::procedimientoLeer()) {
     return SensorTds::dstPpm();
   }
   return NAN;
 }
 
-float leerLuminosidad() {
+float leerLuminosidad() {  // LDR en GPIO39
   SensorLuminosidad::procedimientoLeer();
   return SensorLuminosidad::porcentaje();
 }
 
-float leerFlujo() {
-  SensorFlujo::procedimientoLeer();
-  return SensorFlujo::litrosPorMinuto();
+float leerFlujo() {  // Turbidity Sensor V1.0 en GPIO36, alimentado a 3,2 V
+  uint32_t sumaMv = 0;
+  for (int i = 0; i < 16; i++) {
+    sumaMv += analogReadMilliVolts(PIN_FLUJO);
+  }
+  const float voltios = (sumaMv / 16.0f) / 1000.0f;
+  float pct = 100.0f * (1.6f - voltios) / 1.6f;
+  if (pct < 0.0f) pct = 0.0f;
+  if (pct > 100.0f) pct = 100.0f;
+  Serial.printf("Turbidez: %.3f V → %.1f %%\n", voltios, pct);
+  return pct;
 }
 
 float leerHumedadSuelo() {
@@ -1830,16 +2532,17 @@ void publicarHistorico() {
   if (SensorDs18b20::valorValido(temp)) {
     guardarHistoricoSensor("temperatura", temp);
   }
-  if (SensorOxigeno::valorValido(o2)) {
+  if (SensorOxigeno::sondaConectada() && SensorOxigeno::valorValido(o2) &&
+      o2 > 0.0f) {
     guardarHistoricoSensor("oxigeno", o2);
   }
-  if (SensorRop::valorValido(rop)) {
+  if (SensorRop::sondaConectada() && SensorRop::valorValido(rop) && rop > 0.0f) {
     guardarHistoricoSensor("orp", rop);
   }
-  if (SensorPh::valorValido(ph)) {
+  if (SensorPh::valorValido(ph) && ph > 0.0f) {
     guardarHistoricoSensor("ph", ph);
   }
-  if (SensorTds::valorValido(tds)) {
+  if (SensorTds::valorValido(tds) && tds > 0.0f) {
     guardarHistoricoSensor("tds", tds);
   }
   if (SensorLuminosidad::sondaConectada() &&
@@ -1893,15 +2596,20 @@ void setup() {
   Serial.begin(115200);
   delay(100);
   Serial.println("\n=== AquaControl ESP32 ===");
+  Serial.printf("Firmware %s\n", FIRMWARE_AQUACONTROL);
 
   SensorDht21::iniciar();
   SensorDs18b20::iniciar();
   SensorOxigeno::iniciar();
-  SensorTds::iniciar();
+  SensorTds::iniciar();  // TDS Meter V1, pin A GPIO35
   SensorPh::iniciar();
   SensorRop::iniciar();
-  SensorLuminosidad::iniciar();
+  SensorLuminosidad::iniciar();  // LDR → GPIO39
   SensorFlujo::iniciar();
+  analogReadResolution(12);
+#if defined(ADC_11db)
+  analogSetPinAttenuation(PIN_FLUJO, ADC_11db);
+#endif
 
 #if MODO_PRUEBA_SALIDAS
   Serial.println(">>> MODO_PRUEBA_SALIDAS=1 — ciclo ON/OFF 5 s (pon 0 para modo normal)");
@@ -1909,11 +2617,6 @@ void setup() {
   iniciarSalidasAc();
   return;
 #endif
-
-  if (strlen(USER_PASSWORD) == 0 || strcmp(USER_PASSWORD, "PON_AQUI_LA_CONTRASEÑA_DEL_RESET") == 0) {
-    Serial.println(">>> ERROR: USER_PASSWORD vacio en secrets.h");
-    Serial.println(">>> Pon la contraseña de Firebase Authentication (email/password).");
-  }
 
   EEPROM.begin(EEPROM_SIZE);
 
@@ -1925,6 +2628,9 @@ void setup() {
 #endif
 
   EepromControl::aplicarSetpointsAlPid();
+#if CONTROL_ALIMENTACION_ACTIVO
+  ControlAlimentacion::iniciar();
+#endif
 
   if (!eepromValida() || usuarioFirebase.length() == 0) {
     usuarioFirebase = String(USUARIO_FIREBASE);
@@ -1943,6 +2649,10 @@ void setup() {
                   redWifi.c_str(), usuarioFirebase.c_str(), numeroTanque);
     actualizarRutas();
     wifiOk = conectarWiFi();
+    SensorFlujo::procedimientoLeer();
+    turbidez = SensorFlujo::ultimaLectura();
+    Serial.printf("turbidez %.1f %%\n", turbidez);
+    if (wifiOk) SensorFlujo::procedimientoPublicar();
     if (wifiOk && finalizarConexionWifi(false)) {
       sistemaListo = true;
     } else {
@@ -1988,6 +2698,8 @@ void setup() {
   ultimoTdsPh = millis() - AC_TDS_PH_MS;
   servicioSensores();
   actualizarLedsEstado();
+  turbidez = SensorFlujo::ultimaLectura();
+  Serial.printf("turbidez %.1f %%\n", turbidez);
 }
 
 void servicioSensores() {
@@ -2033,7 +2745,6 @@ void servicioSensores() {
       SensorPh::procedimientoPublicar();
       SensorRop::procedimientoPublicar();
       SensorLuminosidad::procedimientoPublicar();
-      SensorFlujo::procedimientoPublicar();
       datosSensoresActivos = true;
       actualizarLedsEstado();
     } else {
@@ -2041,6 +2752,10 @@ void servicioSensores() {
       SensorPh::procedimientoLeer();
       SensorRop::procedimientoLeer();
       SensorLuminosidad::procedimientoLeer();
+    }
+    if (WiFi.status() == WL_CONNECTED && rutaTanqueBase.length() > 0) {
+      SensorFlujo::procedimientoPublicar();
+    } else {
       SensorFlujo::procedimientoLeer();
     }
   }
@@ -2077,16 +2792,18 @@ void servicioSensores() {
     if (SensorDht21::valorValidoHum(humedad)) {
       guardarHistoricoSensor5Min("humedad", humedad);
     }
-    if (SensorOxigeno::valorValido(o2)) {
+    if (SensorOxigeno::sondaConectada() && SensorOxigeno::valorValido(o2) &&
+        o2 > 0.0f) {
       guardarHistoricoSensor5Min("oxigeno", o2);
     }
-    if (SensorRop::valorValido(rop)) {
+    if (SensorRop::sondaConectada() && SensorRop::valorValido(rop) &&
+        rop > 0.0f) {
       guardarHistoricoSensor5Min("orp", rop);
     }
-    if (SensorTds::valorValido(tds)) {
+    if (SensorTds::valorValido(tds) && tds > 0.0f) {
       guardarHistoricoSensor5Min("tds", tds);
     }
-    if (SensorPh::valorValido(ph)) {
+    if (SensorPh::valorValido(ph) && ph > 0.0f) {
       guardarHistoricoSensor5Min("ph", ph);
     }
     if (SensorLuminosidad::sondaConectada() &&
@@ -2109,6 +2826,82 @@ void servicioSensores() {
   }
 }
 
+/**
+ * Fuera de rango = banda de alarma de ese sensor.
+ * Una fila puede pedir su salida y la de junto.
+ * Cada GPIO queda HIGH solo si SU equipo está habilitado y alguna fila lo pide.
+ * Apagar recirculación no baja GPIO14. Apagar nanoburbujas no baja GPIO18.
+ */
+void aplicarSalidasPorBanda() {
+  float hist = 0.0f;
+  uint8_t sent = 0;
+  bool pideCalefactor = false;
+  bool pideNanoOxigeno = false;
+  bool pideNanoOrp = false;
+  bool pideRecircOxigeno = false;
+  bool pideRecircOrp = false;
+  bool pideRecambio = false;
+
+  {
+    float t = NAN;
+    publicado_("temperatura", t);
+    float sp = ControlPidTemp::setpoint();
+    setupPublicado_("setup_temperatura", nullptr, 5.0f, 45.0f, sp);
+    bandaAlarma_("temperatura", 10.0f, 2, hist, sent);
+    /* El calefactor solo calienta. Por encima del setup, GPIO13 queda OFF. */
+    const float bajoTemp = sp * (1.0f - hist / 100.0f);
+    if (SensorDs18b20::valorValido(t) && t < bajoTemp) {
+      pideCalefactor = true;
+    }
+  }
+  {
+    float o2 = NAN;
+    publicado_("oxigeno", o2);
+    float sp = ControlPidO2::setpoint();
+    setupPublicado_("setup_oxigeno", nullptr, 3.0f, 15.0f, sp);
+    bandaAlarma_("oxigeno", 5.0f, 0, hist, sent);
+    if (o2 > 0.0f && SensorOxigeno::valorValido(o2) &&
+        lecturaFueraDeBanda_(o2, sp, hist, sent)) {
+      pideNanoOxigeno = true;
+      pideRecircOxigeno = true;
+    }
+  }
+  {
+    float rop = NAN;
+    publicadoUno_("orp", "rop", rop);
+    float sp = ControlPidRop::setpoint();
+    setupPublicado_("setup_ORP", "setup_ROP", 0.0f, 2000.0f, sp);
+    bandaAlarma_("orp", 10.0f, 2, hist, sent);
+    if (rop > 0.0f && SensorRop::valorValido(rop) &&
+        lecturaFueraDeBanda_(rop, sp, hist, sent)) {
+      pideRecircOrp = true;
+      pideNanoOrp = true;
+    }
+  }
+  {
+    float dst = NAN;
+    publicadoUno_("tds", "dst", dst);
+    float sp = ControlPidDst::setpoint();
+    setupPublicado_("setup_DST", "setup_tds", 0.0f, 2000.0f, sp);
+    bandaAlarma_("tds", 10.0f, 1, hist, sent);
+    if (dst > 0.0f && SensorTds::valorValido(dst) &&
+        lecturaFueraDeBanda_(dst, sp, hist, sent)) {
+      pideRecambio = true;
+    }
+  }
+
+  const bool nanoHab = ControlPidO2::activo();
+  const bool recircHab = ControlPidRop::activo_();
+  digitalWrite(PIN_SAL_CALENTADOR,
+              (pideCalefactor && ControlPidTemp::estaActivo()) ? HIGH : LOW);
+  digitalWrite(PIN_SAL_NANOBURBUJAS,
+              ((pideNanoOxigeno || pideNanoOrp) && nanoHab) ? HIGH : LOW);
+  digitalWrite(PIN_SAL_RECIRCULACION,
+              ((pideRecircOxigeno || pideRecircOrp) && recircHab) ? HIGH : LOW);
+  digitalWrite(PIN_SAL_RECIRCULADOR,
+              (pideRecambio && ControlPidDst::activo()) ? HIGH : LOW);
+}
+
 void loop() {
 #if MODO_PRUEBA_SALIDAS
   procedimientoModoPrueba();
@@ -2122,6 +2915,7 @@ void loop() {
 
   monitorearWiFi();
   servicioSensores();
+  turbidez = SensorFlujo::ultimaLectura();
 #if CONTROL_PID_TEMP_ACTIVO
   ControlPidTemp::procedimientoDesdeLoop();
 #endif
@@ -2137,6 +2931,16 @@ void loop() {
 #if CONTROL_PID_DST_ACTIVO
   ControlPidDst::procedimientoDesdeLoop();
 #endif
+#if CONTROL_PID_PH_ACTIVO
+  ControlPidPh::procedimientoDesdeLoop();
+#endif
+#if CONTROL_PID_LUX_ACTIVO
+  ControlPidLux::procedimientoDesdeLoop();
+#endif
+#if CONTROL_ALIMENTACION_ACTIVO
+  ControlAlimentacion::procedimientoDesdeLoop();
+#endif
+  aplicarSalidasPorBanda();
   actualizarLedsEstado();
 
   if (!wifiOk) {
@@ -2151,7 +2955,10 @@ void loop() {
       }
     }
     delay(200);
-    if (!wifiOk) return;
+    if (!wifiOk) {
+      afirmarAlimentacionSiHayPulso();
+      return;
+    }
   }
 
   unsigned long ahora = millis();
@@ -2181,8 +2988,16 @@ void loop() {
     leerSetupDstDesdeFirebase();
     leerSetupPhDesdeFirebase();
     leerSetupRopDesdeFirebase();
+    leerSetupLuminosidadDesdeFirebase();
+    leerSetupTransparenciaDesdeFirebase();
+#if CONTROL_ALIMENTACION_ACTIVO
+    sincronizarAlimentacionDesdeFirebase();
+#endif
+    leerVolumenDesdeFirebase();
+    leerHomogenizacionDesdeFirebase();
     actualizarLedsEstado();
   }
 
+  afirmarAlimentacionSiHayPulso();
   delay(50);
 }

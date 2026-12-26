@@ -244,13 +244,7 @@ inline void iniciar() {
 
 inline void setActivo(bool on) {
   activo() = on;
-  if (!on) {
-    aplicarPotencia_(0.0f);
-    dispararHabilitado() = false;
-    digitalWrite(PIN_TRIAC_CALENTADOR, LOW);
-  } else {
-    aplicarPotencia_(potenciaPct_());
-  }
+  dispararHabilitado() = false;
 }
 
 inline void setSetpoint(float t) {
@@ -275,6 +269,9 @@ inline bool estaActivo() { return activo(); }
  *   3) Actualiza ángulo de disparo (usado por ISR de cruce por cero)
  */
 inline void procedimientoDesdeLoop() {
+  /* GPIO13 lo escribe el .ino: ON solo si el agua está bajo la banda. El TRIAC no dispara. */
+  dispararHabilitado() = false;
+  return;
   if (!activo()) {
     dispararHabilitado() = false;
     return;
