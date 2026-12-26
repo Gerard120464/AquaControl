@@ -21,9 +21,13 @@
 #include "pines_aquacontrol.h"
 #include "sensores_ds18b20.h"
 
-/** Núcleo del calentador. El loop de Arduino sigue en el núcleo 1. */
+/** Núcleo del calentador. El WiFi del ESP32 usa el núcleo 0.
+ *  El loop de Arduino corre en el núcleo 1 con prioridad 1. */
 #ifndef PID_TEMP_CORE
-#define PID_TEMP_CORE 0
+#define PID_TEMP_CORE 1
+#endif
+#ifndef PID_TEMP_PRIO
+#define PID_TEMP_PRIO 2
 #endif
 
 #ifndef PIN_CRUCE_CERO
@@ -448,15 +452,17 @@ inline void iniciarTarea() {
   if (tarea_() != nullptr) return;
   asegurarMutexPid_();
   const BaseType_t ok = xTaskCreatePinnedToCore(
-      tareaCalefactor_, "pid_temp", 8192, nullptr, 2, &tarea_(), PID_TEMP_CORE);
+      tareaCalefactor_, "pid_temp", 8192, nullptr, PID_TEMP_PRIO, &tarea_(),
+      PID_TEMP_CORE);
   if (ok != pdPASS) {
     tarea_() = nullptr;
     Serial.println("[PID Temp] ERROR: no se pudo crear la tarea del calentador");
     return;
   }
   SensorDs18b20::reservarBusParaTarea();
-  Serial.printf("[PID Temp] control en núcleo %d | loop Arduino en núcleo %d\n",
-                PID_TEMP_CORE, xPortGetCoreID());
+  Serial.printf(
+      "[PID Temp] control en núcleo %d prio %d | loop Arduino en núcleo %d prio 1\n",
+      PID_TEMP_CORE, PID_TEMP_PRIO, xPortGetCoreID());
 }
 
 }  // namespace ControlPidTemp
