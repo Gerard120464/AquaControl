@@ -2958,7 +2958,7 @@ void aplicarSalidasPorBanda() {
               (pideRecambio && ControlPidDst::activo()) ? HIGH : LOW);
 }
 
-/** GPIO13 cada 500 ms con la sonda local. No espera la publicación ni el servidor. */
+/** Sonda local cada 500 ms. El PID calcula y el TRIAC sigue esa salida. */
 void aplicarCalefactorRapido_() {
   if (millis() - ultimoCalefactor < CALEFACTOR_INTERVAL_MS) return;
   ultimoCalefactor = millis();
@@ -2966,13 +2966,12 @@ void aplicarCalefactorRapido_() {
   SensorDs18b20::procedimientoLeer();
   const float t = SensorDs18b20::temperaturaAgua();
   const float sp = ControlPidTemp::setpoint();
-  float hist = 10.0f;
-  uint8_t sent = 2;
-  bandaAlarma_("temperatura", 10.0f, 2, hist, sent, false);
-  const float bajoTemp = sp * (1.0f - hist / 100.0f);
-  const bool pide = ControlPidTemp::estaActivo() &&
-                    SensorDs18b20::valorValido(t) && t < bajoTemp;
-  digitalWrite(PIN_SAL_CALENTADOR, pide ? HIGH : LOW);
+  if (!ControlPidTemp::estaActivo() || !SensorDs18b20::valorValido(t) || t >= sp) {
+    ControlPidTemp::forzarApagado();
+  }
+#if CONTROL_PID_TEMP_ACTIVO
+  ControlPidTemp::procedimientoDesdeLoop();
+#endif
   aplicarAlarmaLocal_();
 }
 

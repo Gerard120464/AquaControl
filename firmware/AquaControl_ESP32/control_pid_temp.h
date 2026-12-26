@@ -242,8 +242,18 @@ inline void iniciar() {
                 kp(), ki(), kd(), (unsigned long)PID_TEMP_MS);
 }
 
+inline void forzarApagado() {
+  aplicarPotencia_(0.0f);
+  dispararHabilitado() = false;
+  digitalWrite(PIN_TRIAC_CALENTADOR, LOW);
+}
+
 inline void setActivo(bool on) {
   activo() = on;
+  if (!on) {
+    forzarApagado();
+    return;
+  }
   dispararHabilitado() = false;
 }
 
@@ -269,11 +279,8 @@ inline bool estaActivo() { return activo(); }
  *   3) Actualiza ángulo de disparo (usado por ISR de cruce por cero)
  */
 inline void procedimientoDesdeLoop() {
-  /* GPIO13 lo escribe el .ino: ON solo si el agua está bajo la banda. El TRIAC no dispara. */
-  dispararHabilitado() = false;
-  return;
   if (!activo()) {
-    dispararHabilitado() = false;
+    forzarApagado();
     return;
   }
 
@@ -283,13 +290,17 @@ inline void procedimientoDesdeLoop() {
   const float dtSeg = (ahora - ultimoPidMs_()) / 1000.0f;
   ultimoPidMs_() = ahora;
 
-  // Lectura fresca cada ciclo PID (DS18 ~375 ms @ 10 bit)
-  SensorDs18b20::procedimientoLeer();
+  // Usa la sonda local ya leída en este ciclo. No espera el servidor.
   float t = SensorDs18b20::temperaturaAgua();
   if (!SensorDs18b20::valorValido(t)) {
-    // Sin sensor válido → apagar calentador por seguridad
-    aplicarPotencia_(0.0f);
+    forzarApagado();
     Serial.println("[PID Temp] Sin T válida — potencia 0 %");
+    return;
+  }
+
+  if (t >= setpoint()) {
+    forzarApagado();
+    Serial.printf("[PID Temp] T=%.2f°C >= sp=%.1f — potencia 0 %%\n", t, setpoint());
     return;
   }
 
