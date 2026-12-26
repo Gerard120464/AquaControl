@@ -41,12 +41,14 @@
 #define PID_TEMP_MS 500UL
 #endif
 
-/** Ganancias PID (ajustar en campo) */
+/** Ganancias PID (ajustar en campo).
+ *  Kp=8 dejaba 1.75 °C de error en ~14 % y el tanque no corregía.
+ *  Con Kp=40, 1.75 °C pide ~70 % desde el primer cálculo. */
 #ifndef PID_KP
-#define PID_KP 8.0f
+#define PID_KP 40.0f
 #endif
 #ifndef PID_KI
-#define PID_KI 0.15f
+#define PID_KI 1.20f
 #endif
 #ifndef PID_KD
 #define PID_KD 2.0f
@@ -118,6 +120,10 @@ inline float& integral_() {
 }
 inline float& errorAnterior_() {
   static float v = 0.0f;
+  return v;
+}
+inline bool& derivLista_() {
+  static bool v = false;
   return v;
 }
 inline float& potenciaPct_() {
@@ -208,10 +214,21 @@ inline void calcularPid_(float temperatura, float dtSeg) {
   if (integral_() > iMax) integral_() = iMax;
   if (integral_() < -iMax) integral_() = -iMax;
 
-  const float deriv = (error - errorAnterior_()) / dtSeg;
+  // La primera muestra no tiene error previo: un 0 inventa un pico de D
+  // (1.75 °C / 0.5 s × Kd 2 ≈ 7 %) y deja la salida cerca del 21 %.
+  float deriv = 0.0f;
+  if (derivLista_()) {
+    deriv = (error - errorAnterior_()) / dtSeg;
+  } else {
+    derivLista_() = true;
+  }
   errorAnterior_() = error;
 
   float u = kp() * error + ki() * integral_() + kd() * deriv;
+  if (u > 100.0f && ki() > 0.001f) {
+    integral_() -= (u - 100.0f) / ki();
+    if (integral_() < 0.0f) integral_() = 0.0f;
+  }
   aplicarPotencia_(u);
 }
 
@@ -246,6 +263,9 @@ inline void forzarApagado() {
   aplicarPotencia_(0.0f);
   dispararHabilitado() = false;
   digitalWrite(PIN_TRIAC_CALENTADOR, LOW);
+  // Sin esto la integral queda cargada y, al bajar 0.25 °C, vuelve a 100 %.
+  integral_() = 0.0f;
+  derivLista_() = false;
 }
 
 inline void setActivo(bool on) {
@@ -267,6 +287,7 @@ inline void setSetpoint(float t) {
 inline void resetIntegral() {
   integral_() = 0.0f;
   errorAnterior_() = 0.0f;
+  derivLista_() = false;
 }
 
 inline float potencia() { return potenciaPct_(); }
