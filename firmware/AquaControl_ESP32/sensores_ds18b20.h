@@ -10,6 +10,8 @@
 #include <Arduino.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include "pines_aquacontrol.h"
 #include "firebase_escritura.h"
 
@@ -35,6 +37,42 @@ inline int& sensoresDetectados() {
 inline float& ultimaTempAgua() {
   static float v = NAN;
   return v;
+}
+
+inline float temperaturaAgua();
+
+inline SemaphoreHandle_t& mutexBus_() {
+  static SemaphoreHandle_t m = nullptr;
+  return m;
+}
+
+inline bool& busEnTarea_() {
+  static bool v = false;
+  return v;
+}
+
+inline void asegurarMutex_() {
+  if (mutexBus_() == nullptr) {
+    mutexBus_() = xSemaphoreCreateMutex();
+  }
+}
+
+inline void tomarBus_() {
+  asegurarMutex_();
+  if (mutexBus_() != nullptr) {
+    xSemaphoreTake(mutexBus_(), portMAX_DELAY);
+  }
+}
+
+inline void soltarBus_() {
+  if (mutexBus_() != nullptr) {
+    xSemaphoreGive(mutexBus_());
+  }
+}
+
+inline void reservarBusParaTarea() {
+  asegurarMutex_();
+  busEnTarea_() = true;
 }
 
 inline bool valorValido(float t) {
@@ -67,6 +105,7 @@ inline void escanearBus() {
 }
 
 inline void iniciar() {
+  asegurarMutex_();
   pinMode(PIN_TEMP_AGUA, INPUT_PULLUP);
   ds18().begin();
   ds18().setWaitForConversion(true);
@@ -74,7 +113,43 @@ inline void iniciar() {
   escanearBus();
 }
 
+/** Lectura local del núcleo del calentador. No consulta el servidor. */
+inline bool leerParaControl() {
+  tomarBus_();
+  if (sensoresDetectados() == 0) {
+    static unsigned long ultimoEscaneo = 0;
+    if (millis() - ultimoEscaneo > 30000UL) {
+      ultimoEscaneo = millis();
+      escanearBus();
+    }
+    if (sensoresDetectados() == 0) {
+      soltarBus_();
+      return false;
+    }
+  }
+
+  conversionRapidaPedida() = false;
+  ds18().setWaitForConversion(true);
+  ds18().requestTemperatures();
+  float tempAgua = ds18().getTempCByIndex(0);
+  bool ok = false;
+  if (valorValido(tempAgua)) {
+    ultimaTempAgua() = tempAgua;
+    ok = true;
+  }
+  soltarBus_();
+
+  if (ok) {
+    Serial.printf("[DS18B20] Lectura → T agua=%.2f°C\n", tempAgua);
+    return true;
+  }
+  Serial.printf("[DS18B20] ERROR lectura (raw=%.2f) — revisar GPIO4 y pull-up\n",
+                tempAgua);
+  return false;
+}
+
 inline void pedirConversionRapida() {
+  if (busEnTarea_()) return;
   if (sensoresDetectados() == 0) {
     static unsigned long ultimoEscaneo = 0;
     if (millis() - ultimoEscaneo > 30000UL) {
@@ -109,8 +184,16 @@ inline bool leerConversionRapida() {
   return false;
 }
 
-/** Solo lectura + log Serial. */
+/** Solo lectura + log Serial. Si la tarea del calentador ya es dueña del bus,
+ *  devuelve la última lectura local y no toca el DS18B20. */
 inline bool procedimientoLeer() {
+  if (busEnTarea_()) {
+    tomarBus_();
+    const float t = ultimaTempAgua();
+    soltarBus_();
+    return valorValido(t);
+  }
+  tomarBus_();
   if (sensoresDetectados() == 0) {
     // Reintentar detectar (sensor conectado después del arranque)
     static unsigned long ultimoEscaneo = 0;
@@ -118,16 +201,21 @@ inline bool procedimientoLeer() {
       ultimoEscaneo = millis();
       escanearBus();
     }
-    if (sensoresDetectados() == 0) return false;
+    if (sensoresDetectados() == 0) {
+      soltarBus_();
+      return false;
+    }
   }
 
   conversionRapidaPedida() = false;
   ds18().setWaitForConversion(true);
   ds18().requestTemperatures();
   float tempAgua = ds18().getTempCByIndex(0);
+  bool ok = valorValido(tempAgua);
+  if (ok) ultimaTempAgua() = tempAgua;
+  soltarBus_();
 
-  if (valorValido(tempAgua)) {
-    ultimaTempAgua() = tempAgua;
+  if (ok) {
     Serial.printf("[DS18B20] Lectura → T agua=%.2f°C\n", tempAgua);
     return true;
   }
@@ -144,7 +232,7 @@ inline void procedimientoPublicar() {
     return;
   }
 
-  float tempAgua = ultimaTempAgua();
+  float tempAgua = temperaturaAgua();
   if (escribirSensorFirebaseFloat(rutaTanqueBase + "/temperatura", tempAgua)) {
     Serial.printf("[DS18B20] servidor OK → T agua=%.2f°C\n", tempAgua);
   } else {
@@ -153,7 +241,10 @@ inline void procedimientoPublicar() {
 }
 
 inline float temperaturaAgua() {
-  return ultimaTempAgua();
+  tomarBus_();
+  const float t = ultimaTempAgua();
+  soltarBus_();
+  return t;
 }
 
 }  // namespace SensorDs18b20

@@ -2771,6 +2771,10 @@ void setup() {
   actualizarLedsEstado();
   turbidez = SensorFlujo::ultimaLectura();
   Serial.printf("turbidez %.1f %%\n", turbidez);
+
+#if CONTROL_PID_TEMP_ACTIVO && !MODO_PRUEBA_SALIDAS
+  ControlPidTemp::iniciarTarea();
+#endif
 }
 
 void servicioSensores() {
@@ -2966,45 +2970,11 @@ void aplicarSalidasPorBanda() {
               (pideRecambio && ControlPidDst::activo()) ? HIGH : LOW);
 }
 
-void cerrarCicloPidLocal_() {
-  const float t = SensorDs18b20::temperaturaAgua();
-  const float sp = ControlPidTemp::setpoint();
-  if (!ControlPidTemp::estaActivo() || !SensorDs18b20::valorValido(t) || t >= sp) {
-    ControlPidTemp::forzarApagado();
-  }
-#if CONTROL_PID_TEMP_ACTIVO
-  ControlPidTemp::procedimientoDesdeLoop();
-#endif
-  aplicarAlarmaLocal_();
-  SensorDs18b20::pedirConversionRapida();
-}
+/** El PID, el DS18B20 local y el TRIAC corren en su propia tarea.
+ *  El loop ya no espera esa lectura antes de las consultas HTTPS. */
+void aplicarCalefactorRapido_() {}
 
-/** Sonda local cada 500 ms. No espera la conversión ni el servidor. */
-void aplicarCalefactorRapido_() {
-  if (SensorDs18b20::conversionRapidaLista()) {
-    SensorDs18b20::leerConversionRapida();
-    ultimoCalefactor = millis();
-    cerrarCicloPidLocal_();
-    return;
-  }
-  if (SensorDs18b20::conversionRapidaPedida()) return;
-  if (millis() - ultimoCalefactor < CALEFACTOR_INTERVAL_MS) return;
-  SensorDs18b20::pedirConversionRapida();
-}
-
-/** Termina la lectura local y el PID antes de una espera HTTPS. */
-void asegurarPidAntesDeEspera_() {
-  if (!SensorDs18b20::conversionRapidaPedida()) {
-    SensorDs18b20::pedirConversionRapida();
-  }
-  const unsigned long inicio = millis();
-  while (SensorDs18b20::conversionRapidaPedida() &&
-         !SensorDs18b20::conversionRapidaLista()) {
-    if (millis() - inicio > 250UL) break;
-    delay(1);
-  }
-  aplicarCalefactorRapido_();
-}
+void asegurarPidAntesDeEspera_() {}
 
 void loop() {
 #if MODO_PRUEBA_SALIDAS
@@ -3035,9 +3005,6 @@ void loop() {
   servicioSensores();
   aplicarAlarmaLocal_();
   turbidez = SensorFlujo::ultimaLectura();
-#if CONTROL_PID_TEMP_ACTIVO
-  ControlPidTemp::procedimientoDesdeLoop();
-#endif
 #if CONTROL_PID_HUMEDAD_ACTIVO
   ControlPidHum::procedimientoDesdeLoop();
 #endif

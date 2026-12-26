@@ -15,8 +15,16 @@
 #define CONTROL_PID_TEMP_H
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include "pines_aquacontrol.h"
 #include "sensores_ds18b20.h"
+
+/** Núcleo del calentador. El loop de Arduino sigue en el núcleo 1. */
+#ifndef PID_TEMP_CORE
+#define PID_TEMP_CORE 0
+#endif
 
 #ifndef PIN_CRUCE_CERO
 #define PIN_CRUCE_CERO 25
@@ -96,8 +104,49 @@ inline volatile bool& activo() {
   return v;
 }
 
-inline float& setpoint() {
+inline float& setpointRef_() {
   static float v = PID_TEMP_SETPOINT;
+  return v;
+}
+
+inline SemaphoreHandle_t& mutexPid_() {
+  static SemaphoreHandle_t m = nullptr;
+  return m;
+}
+
+inline portMUX_TYPE& muxTriac_() {
+  static portMUX_TYPE m = portMUX_INITIALIZER_UNLOCKED;
+  return m;
+}
+
+inline TaskHandle_t& tarea_() {
+  static TaskHandle_t t = nullptr;
+  return t;
+}
+
+inline void asegurarMutexPid_() {
+  if (mutexPid_() == nullptr) {
+    mutexPid_() = xSemaphoreCreateRecursiveMutex();
+  }
+}
+
+inline void tomarPid_() {
+  asegurarMutexPid_();
+  if (mutexPid_() != nullptr) {
+    xSemaphoreTakeRecursive(mutexPid_(), portMAX_DELAY);
+  }
+}
+
+inline void soltarPid_() {
+  if (mutexPid_() != nullptr) {
+    xSemaphoreGiveRecursive(mutexPid_());
+  }
+}
+
+inline float setpoint() {
+  tomarPid_();
+  const float v = setpointRef_();
+  soltarPid_();
   return v;
 }
 
@@ -153,17 +202,22 @@ void IRAM_ATTR isrDisparoTriac_() {
 
 /** ISR: cruce por cero → programa el disparo según el ángulo */
 void IRAM_ATTR isrCrucePorCero_() {
-  if (!dispararHabilitado()) return;
-
+  portENTER_CRITICAL_ISR(&muxTriac_());
+  const bool habilitado = dispararHabilitado();
   const uint32_t d = delayDisparoUs();
+  hw_timer_t* timer = timerDisparo_();
+  portEXIT_CRITICAL_ISR(&muxTriac_());
+
+  if (!habilitado) return;
+
   const uint32_t maxD = halfPeriodUs_() - TRIAC_MARGEN_FIN_US;
   if (d >= maxD) return;  // potencia ~0 % → no dispara
 
-  if (timerDisparo_() == nullptr) return;
+  if (timer == nullptr) return;
 
-  timerRestart(timerDisparo_());
+  timerRestart(timer);
   // ESP32 Arduino 3.x: timerAlarm reemplaza timerAlarmWrite + timerAlarmEnable
-  timerAlarm(timerDisparo_(), (uint64_t)d, false, 0);
+  timerAlarm(timer, (uint64_t)d, false, 0);
 }
 
 /**
@@ -190,17 +244,20 @@ inline void aplicarPotencia_(float potenciaPct) {
   if (potenciaPct < 0.0f) potenciaPct = 0.0f;
   if (potenciaPct > 100.0f) potenciaPct = 100.0f;
 
-  potenciaPct_() = potenciaPct;
   const uint32_t d = potenciaADelayUs_(potenciaPct);
+  const bool habilitar = activo() && (potenciaPct > 0.5f);
+  portENTER_CRITICAL(&muxTriac_());
+  potenciaPct_() = potenciaPct;
   delayDisparoUs() = d;
   anguloGrados_() = delayAAngulo_(d);
-  dispararHabilitado() = activo() && (potenciaPct > 0.5f);
+  dispararHabilitado() = habilitar;
+  portEXIT_CRITICAL(&muxTriac_());
 }
 
 inline void calcularPid_(float temperatura, float dtSeg) {
   if (dtSeg < 0.05f) dtSeg = 0.05f;
 
-  const float error = setpoint() - temperatura;
+  const float error = setpointRef_() - temperatura;
 
   // Anti-windup: no integrar si ya está saturado en la misma dirección
   const float potenciaPrev = potenciaPct_();
@@ -233,6 +290,7 @@ inline void calcularPid_(float temperatura, float dtSeg) {
 }
 
 inline void iniciar() {
+  asegurarMutexPid_();
   pinMode(PIN_TRIAC_CALENTADOR, OUTPUT);
   digitalWrite(PIN_TRIAC_CALENTADOR, LOW);
 
@@ -254,86 +312,151 @@ inline void iniciar() {
 
   Serial.printf(
       "[PID Temp] ZC=GPIO%u TRIAC=GPIO%u | %u Hz | setpoint=%.1f°C\n",
-      PIN_CRUCE_CERO, PIN_TRIAC_CALENTADOR, (unsigned)AC_FREQ_HZ, setpoint());
+      PIN_CRUCE_CERO, PIN_TRIAC_CALENTADOR, (unsigned)AC_FREQ_HZ, setpointRef_());
   Serial.printf("[PID Temp] Kp=%.2f Ki=%.3f Kd=%.2f periodo=%lu ms\n",
                 kp(), ki(), kd(), (unsigned long)PID_TEMP_MS);
 }
 
-inline void forzarApagado() {
+inline void forzarApagadoSinLock_() {
   aplicarPotencia_(0.0f);
+  portENTER_CRITICAL(&muxTriac_());
   dispararHabilitado() = false;
+  portEXIT_CRITICAL(&muxTriac_());
   digitalWrite(PIN_TRIAC_CALENTADOR, LOW);
   // Sin esto la integral queda cargada y, al bajar 0.25 °C, vuelve a 100 %.
   integral_() = 0.0f;
   derivLista_() = false;
 }
 
+inline void forzarApagado() {
+  tomarPid_();
+  forzarApagadoSinLock_();
+  soltarPid_();
+}
+
 inline void setActivo(bool on) {
-  if (activo() == on) return;
-  activo() = on;
-  if (!on) {
-    forzarApagado();
+  tomarPid_();
+  if (activo() == on) {
+    soltarPid_();
     return;
   }
-  dispararHabilitado() = potenciaPct_() > 0.5f;
+  activo() = on;
+  if (!on) {
+    forzarApagadoSinLock_();
+    soltarPid_();
+    return;
+  }
+  const bool habilitar = potenciaPct_() > 0.5f;
+  portENTER_CRITICAL(&muxTriac_());
+  dispararHabilitado() = habilitar;
+  portEXIT_CRITICAL(&muxTriac_());
+  soltarPid_();
 }
 
 inline void setSetpoint(float t) {
   if (t < 5.0f) t = 5.0f;
   if (t > 45.0f) t = 45.0f;
-  setpoint() = t;
+  tomarPid_();
+  setpointRef_() = t;
+  soltarPid_();
 }
 
 inline void resetIntegral() {
+  tomarPid_();
   integral_() = 0.0f;
   errorAnterior_() = 0.0f;
   derivLista_() = false;
+  soltarPid_();
 }
 
-inline float potencia() { return potenciaPct_(); }
-inline float angulo() { return anguloGrados_(); }
+inline float potencia() {
+  portENTER_CRITICAL(&muxTriac_());
+  const float v = potenciaPct_();
+  portEXIT_CRITICAL(&muxTriac_());
+  return v;
+}
+inline float angulo() {
+  portENTER_CRITICAL(&muxTriac_());
+  const float v = anguloGrados_();
+  portEXIT_CRITICAL(&muxTriac_());
+  return v;
+}
 inline bool estaActivo() { return activo(); }
 
 /**
- * Procedimiento para el loop():
- *   1) Lee temperatura agua (DS18B20 cache / lectura)
- *   2) Calcula PID cada PID_TEMP_MS
- *   3) Actualiza ángulo de disparo (usado por ISR de cruce por cero)
+ * Un ciclo de control. La tarea del núcleo del calentador lo llama
+ * cada PID_TEMP_MS, después de la lectura local del DS18B20.
  */
-inline void procedimientoDesdeLoop() {
+inline void cicloControl_() {
+  tomarPid_();
   if (!activo()) {
-    forzarApagado();
+    forzarApagadoSinLock_();
+    soltarPid_();
     return;
   }
 
   const unsigned long ahora = millis();
-  if (ahora - ultimoPidMs_() < PID_TEMP_MS) return;
-
   float dtSeg = (ahora - ultimoPidMs_()) / 1000.0f;
   ultimoPidMs_() = ahora;
   const float dtMax = (PID_TEMP_MS * 2UL) / 1000.0f;
+  if (dtSeg < 0.05f) dtSeg = 0.05f;
   if (dtSeg > dtMax) dtSeg = dtMax;
 
-  // Usa la sonda local ya leída en este ciclo. No espera el servidor.
   float t = SensorDs18b20::temperaturaAgua();
+  const float sp = setpointRef_();
   if (!SensorDs18b20::valorValido(t)) {
-    forzarApagado();
+    forzarApagadoSinLock_();
+    soltarPid_();
     Serial.println("[PID Temp] Sin T válida — potencia 0 %");
     return;
   }
 
-  if (t >= setpoint()) {
-    forzarApagado();
-    Serial.printf("[PID Temp] T=%.2f°C >= sp=%.1f — potencia 0 %%\n", t, setpoint());
+  if (t >= sp) {
+    forzarApagadoSinLock_();
+    soltarPid_();
+    Serial.printf("[PID Temp] T=%.2f°C >= sp=%.1f — potencia 0 %%\n", t, sp);
     return;
   }
 
   calcularPid_(t, dtSeg);
+  const float p = potencia();
+  const float ang = angulo();
+  const uint32_t d = delayDisparoUs();
+  soltarPid_();
 
   Serial.printf(
       "[PID Temp] T=%.2f°C sp=%.1f err=%.2f → P=%.0f%% ángulo=%.0f° delay=%lu us\n",
-      t, setpoint(), setpoint() - t, potenciaPct_(), anguloGrados_(),
-      (unsigned long)delayDisparoUs());
+      t, sp, sp - t, p, ang, (unsigned long)d);
+}
+
+inline void procedimientoDesdeLoop() {
+  cicloControl_();
+}
+
+inline void tareaCalefactor_(void*) {
+  Serial.printf("[PID Temp] tarea en núcleo %d\n", xPortGetCoreID());
+  TickType_t ultimo = xTaskGetTickCount();
+  for (;;) {
+    SensorDs18b20::leerParaControl();
+    cicloControl_();
+    vTaskDelayUntil(&ultimo, pdMS_TO_TICKS(PID_TEMP_MS));
+  }
+}
+
+/** Arranca el PID, la sonda local y el TRIAC en el núcleo PID_TEMP_CORE. */
+inline void iniciarTarea() {
+  if (tarea_() != nullptr) return;
+  asegurarMutexPid_();
+  const BaseType_t ok = xTaskCreatePinnedToCore(
+      tareaCalefactor_, "pid_temp", 8192, nullptr, 2, &tarea_(), PID_TEMP_CORE);
+  if (ok != pdPASS) {
+    tarea_() = nullptr;
+    Serial.println("[PID Temp] ERROR: no se pudo crear la tarea del calentador");
+    return;
+  }
+  SensorDs18b20::reservarBusParaTarea();
+  Serial.printf("[PID Temp] control en núcleo %d | loop Arduino en núcleo %d\n",
+                PID_TEMP_CORE, xPortGetCoreID());
 }
 
 }  // namespace ControlPidTemp
