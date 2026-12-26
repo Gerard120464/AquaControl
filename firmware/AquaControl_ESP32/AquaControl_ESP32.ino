@@ -194,6 +194,7 @@ unsigned long ultimoFlujo = 0;
 unsigned long ultimoHistorico5Min = 0;
 unsigned long ultimoAvisoConfig = 0;
 unsigned long ultimoEquipos = 0;
+unsigned long ultimoSalidasBanda = 0;
 unsigned long ultimoWifiRetry = 0;
 bool configRecibidaEnSesion = false;
 AcEstadoSistema estadoSistema = AC_ESTADO_INICIO;
@@ -1057,6 +1058,7 @@ bool conectarWiFi() {
   detenerPortalConfiguracion();
 
   if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == redWifi) {
+    WiFi.setSleep(false);
     Serial.print("WiFi ya conectado. IP: ");
     Serial.println(WiFi.localIP());
     return true;
@@ -1064,6 +1066,7 @@ bool conectarWiFi() {
 
   Serial.println("Conectando WiFi: " + redWifi);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.disconnect(true);
   delay(300);
   WiFi.begin(redWifi.c_str(), claveWifi.c_str());
@@ -1071,6 +1074,7 @@ bool conectarWiFi() {
   unsigned long inicio = millis();
   while (millis() - inicio < WIFI_TIMEOUT_MS) {
     if (WiFi.status() == WL_CONNECTED) {
+      WiFi.setSleep(false);
       Serial.print("WiFi OK. IP: ");
       Serial.println(WiFi.localIP());
       configurarNTP();
@@ -1897,22 +1901,24 @@ void marcarDesconectadoFirebase() {
   Serial.println("Servidor → conectado=0 (sin señal)");
 }
 
-void publicarHeartbeat() {
+bool publicarHeartbeat() {
   if (WiFi.status() != WL_CONNECTED) {
     wifiOk = false;
-    return;
+    return false;
   }
 
   if (!Firebase.ready()) {
-    if (!iniciarFirebase()) return;
+    if (!iniciarFirebase()) return false;
   }
 
   String ts = timestampHeartbeat();
   escribirFirebaseInterno(rutaTanqueBase + "/conectado", "1");
-  escribirFirebaseInterno(rutaTanqueBase + "/ultimoHeartbeat", ts);
+  const bool avisoTanque =
+      escribirFirebaseInterno(rutaTanqueBase + "/ultimoHeartbeat", ts);
   escribirFirebaseInterno("/" + usuarioFirebase + "/conectado", "1");
   escribirFirebaseInterno("/" + usuarioFirebase + "/ultimoHeartbeat", ts);
-  Serial.println("Heartbeat → " + ts);
+  if (avisoTanque) Serial.println("Heartbeat → " + ts);
+  return avisoTanque;
 }
 
 void heartbeat() {
@@ -2914,6 +2920,9 @@ void loop() {
   }
 
   monitorearWiFi();
+  if (wifiOk && millis() - ultimoHeartbeat >= HEARTBEAT_MS) {
+    if (publicarHeartbeat()) ultimoHeartbeat = millis();
+  }
   servicioSensores();
   turbidez = SensorFlujo::ultimaLectura();
 #if CONTROL_PID_TEMP_ACTIVO
@@ -2940,7 +2949,6 @@ void loop() {
 #if CONTROL_ALIMENTACION_ACTIVO
   ControlAlimentacion::procedimientoDesdeLoop();
 #endif
-  aplicarSalidasPorBanda();
   actualizarLedsEstado();
 
   if (!wifiOk) {
@@ -2956,6 +2964,10 @@ void loop() {
     }
     delay(200);
     if (!wifiOk) {
+      if (millis() - ultimoSalidasBanda >= EQUIPOS_INTERVAL_MS) {
+        ultimoSalidasBanda = millis();
+        aplicarSalidasPorBanda();
+      }
       afirmarAlimentacionSiHayPulso();
       return;
     }
@@ -2963,9 +2975,9 @@ void loop() {
 
   unsigned long ahora = millis();
 
-  if (ahora - ultimoHeartbeat >= HEARTBEAT_MS) {
-    ultimoHeartbeat = ahora;
-    heartbeat();
+  if (ahora - ultimoSalidasBanda >= EQUIPOS_INTERVAL_MS) {
+    ultimoSalidasBanda = ahora;
+    aplicarSalidasPorBanda();
   }
 
   if (ahora - ultimoHistorico >= HISTORICO_INTERVAL_MS) {
