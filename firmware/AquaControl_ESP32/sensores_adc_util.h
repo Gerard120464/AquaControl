@@ -5,6 +5,33 @@
 #define SENSORES_ADC_UTIL_H
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
+/** El ADC1 es uno solo. La tarea de GPIO14/GPIO18 y el loop no leen a la vez. */
+inline SemaphoreHandle_t& adcMux_() {
+  static SemaphoreHandle_t m = nullptr;
+  return m;
+}
+
+inline void adcMuxAsegurar_() {
+  if (adcMux_() == nullptr) {
+    adcMux_() = xSemaphoreCreateMutex();
+  }
+}
+
+inline void adcMuxTomar_() {
+  adcMuxAsegurar_();
+  if (adcMux_() != nullptr) {
+    xSemaphoreTake(adcMux_(), portMAX_DELAY);
+  }
+}
+
+inline void adcMuxSoltar_() {
+  if (adcMux_() != nullptr) {
+    xSemaphoreGive(adcMux_());
+  }
+}
 
 #ifndef ADC_RAW_MIN_CONECTADO
 /** Por debajo: pin flotante / sin sonda (~0 V). */
@@ -48,7 +75,9 @@ inline bool adcLeerPromedio(uint8_t pin, int &rawPromedio, int &dispersion) {
   int rawMaxM = 0;
 
   for (int i = 0; i < ADC_MUESTRAS_ESTABLES; i++) {
+    adcMuxTomar_();
     const int raw = analogRead(pin);
+    adcMuxSoltar_();
     suma += raw;
     if (raw < rawMinM) rawMinM = raw;
     if (raw > rawMaxM) rawMaxM = raw;
@@ -74,7 +103,9 @@ inline bool adcLeerEstable(uint8_t pin, int &rawPromedio,
   int rawMaxM = 0;
 
   for (int i = 0; i < ADC_MUESTRAS_ESTABLES; i++) {
+    adcMuxTomar_();
     const int raw = analogRead(pin);
+    adcMuxSoltar_();
     if (adcRawEnRango(raw, rawMin, rawMax)) {
       suma += raw;
       validas++;

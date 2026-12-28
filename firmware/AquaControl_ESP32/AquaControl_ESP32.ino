@@ -96,6 +96,7 @@
 #include "control_pid_luminosidad.h"
 #include "control_alimentacion.h"
 #include "eeprom_control.h"
+#include "sensores_adc_util.h"
 #include "sensores_oxigeno.h"
 #include "sensores_tds.h"
 #include "sensores_ph.h"
@@ -259,6 +260,8 @@ void rutinaPruebaLedsSalidas();
 void procedimientoModoPrueba();
 void aplicarEquiposDesdeFirebase();
 void aplicarAlarmaLocal_();
+void aplicarNanoYRecircLocal_();
+void iniciarTareaNanoRecirc_();
 void refrescarConfigAlarma_();
 void aplicarCalefactorRapido_();
 void asegurarPidAntesDeEspera_();
@@ -2546,7 +2549,9 @@ float leerLuminosidad() {  // LDR en GPIO39
 float leerFlujo() {  // Turbidity Sensor V1.0 en GPIO36, alimentado a 3,2 V
   uint32_t sumaMv = 0;
   for (int i = 0; i < 16; i++) {
+    adcMuxTomar_();
     sumaMv += analogReadMilliVolts(PIN_FLUJO);
+    adcMuxSoltar_();
   }
   const float voltios = (sumaMv / 16.0f) / 1000.0f;
   float pct = 100.0f * (1.6f - voltios) / 1.6f;
@@ -2775,6 +2780,9 @@ void setup() {
 #if CONTROL_PID_TEMP_ACTIVO && !MODO_PRUEBA_SALIDAS
   ControlPidTemp::iniciarTarea();
 #endif
+#if (CONTROL_PID_OXIGENO_ACTIVO || CONTROL_PID_ROP_ACTIVO) && !MODO_PRUEBA_SALIDAS
+  iniciarTareaNanoRecirc_();
+#endif
 }
 
 void servicioSensores() {
@@ -2910,10 +2918,8 @@ void servicioSensores() {
 }
 
 /**
- * Fuera de rango = banda de alarma de ese sensor.
- * Una fila puede pedir su salida y la de junto.
- * Cada GPIO queda HIGH solo si SU equipo está habilitado y alguna fila lo pide.
- * Apagar recirculación no baja GPIO14. Apagar nanoburbujas no baja GPIO18.
+ * GPIO19 recambio: fuera de la banda de DST, en el ciclo de 5 s.
+ * GPIO14 y GPIO18 no se escriben aquí: son ON/OFF y los mueve la tarea local.
  */
 void aplicarSalidasPorBanda() {
   float hist = 0.0f;
@@ -2960,14 +2966,86 @@ void aplicarSalidasPorBanda() {
     }
   }
 
-  const bool nanoHab = ControlPidO2::activo();
-  const bool recircHab = ControlPidRop::activo_();
-  digitalWrite(PIN_SAL_NANOBURBUJAS,
-              ((pideNanoOxigeno || pideNanoOrp) && nanoHab) ? HIGH : LOW);
-  digitalWrite(PIN_SAL_RECIRCULACION,
-              ((pideRecircOxigeno || pideRecircOrp) && recircHab) ? HIGH : LOW);
   digitalWrite(PIN_SAL_RECIRCULADOR,
               (pideRecambio && ControlPidDst::activo()) ? HIGH : LOW);
+}
+
+static TaskHandle_t tareaNanoRecircHandle_ = nullptr;
+static bool salidasOnOffEnTarea_ = false;
+
+/**
+ * GPIO14 nanoburbujas y GPIO18 recirculación: ON/OFF con la sonda local.
+ * No espera el ciclo de 5 s ni el valor ya publicado en el servidor.
+ */
+void aplicarNanoYRecircLocal_() {
+  SensorOxigeno::leerParaSalida();
+  SensorRop::leerParaSalida();
+
+  float hist = 0.0f;
+  uint8_t sent = 0;
+  bool pideNano = false;
+  bool pideRecirc = false;
+
+  const float o2 = SensorOxigeno::oxigenoDisuelto();
+  const float spO2 = ControlPidO2::setpoint();
+  bandaAlarma_("oxigeno", 5.0f, 0, hist, sent, false);
+  if (o2 > 0.0f && SensorOxigeno::valorValido(o2) &&
+      lecturaFueraDeBanda_(o2, spO2, hist, sent)) {
+    pideNano = true;
+    pideRecirc = true;
+  }
+
+  const float rop = SensorRop::ropMv();
+  const float spOrp = ControlPidRop::setpoint();
+  bandaAlarma_("orp", 10.0f, 2, hist, sent, false);
+  if (rop > 0.0f && SensorRop::valorValido(rop) &&
+      lecturaFueraDeBanda_(rop, spOrp, hist, sent)) {
+    pideNano = true;
+    pideRecirc = true;
+  }
+
+  const bool nanoOn = pideNano && ControlPidO2::activo();
+  const bool recircOn = pideRecirc && ControlPidRop::activo_();
+  digitalWrite(PIN_SAL_NANOBURBUJAS, nanoOn ? HIGH : LOW);
+  digitalWrite(PIN_SAL_RECIRCULACION, recircOn ? HIGH : LOW);
+
+  static bool ultimoNano = false;
+  static bool ultimoRecirc = false;
+  static bool primera = true;
+  if (primera || nanoOn != ultimoNano || recircOn != ultimoRecirc) {
+    primera = false;
+    ultimoNano = nanoOn;
+    ultimoRecirc = recircOn;
+    Serial.printf("[SALIDAS] nano GPIO14 %s | recirc GPIO18 %s | O2=%.2f ORP=%.0f\n",
+                  nanoOn ? "ON" : "OFF", recircOn ? "ON" : "OFF", o2, rop);
+  }
+}
+
+void tareaNanoRecirc_(void*) {
+  for (;;) {
+    if (sistemaListo) aplicarNanoYRecircLocal_();
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+/** Núcleo 1, prioridad 1: el WiFi sigue en el núcleo 0 y el PID de temperatura no cambia. */
+void iniciarTareaNanoRecirc_() {
+  if (tareaNanoRecircHandle_ != nullptr) return;
+  adcMuxAsegurar_();
+  const BaseType_t ok = xTaskCreatePinnedToCore(
+      tareaNanoRecirc_, "salidas_onoff", 6144, nullptr, 1, &tareaNanoRecircHandle_, 1);
+  if (ok != pdPASS) {
+    tareaNanoRecircHandle_ = nullptr;
+    salidasOnOffEnTarea_ = false;
+    Serial.println("[SALIDAS] sin tarea propia; GPIO14 y GPIO18 siguen en el loop");
+    return;
+  }
+  salidasOnOffEnTarea_ = true;
+  Serial.println("[SALIDAS] GPIO14 y GPIO18 ON/OFF en núcleo 1, sin esperar el ciclo lento");
+}
+
+void aplicarNanoYRecircSiHaceFalta_() {
+  if (!salidasOnOffEnTarea_) aplicarNanoYRecircLocal_();
 }
 
 /** El PID, el DS18B20 local y el TRIAC corren en su propia tarea.
@@ -2988,6 +3066,7 @@ void loop() {
   }
 
   aplicarCalefactorRapido_();
+  aplicarNanoYRecircSiHaceFalta_();
   aplicarAlarmaLocal_();
   monitorearWiFi();
   static bool alarmaConfigLista = false;
@@ -3041,6 +3120,7 @@ void loop() {
     }
     delay(200);
     if (!wifiOk) {
+      aplicarNanoYRecircSiHaceFalta_();
       if (millis() - ultimoSalidasBanda >= EQUIPOS_INTERVAL_MS) {
         ultimoSalidasBanda = millis();
         aplicarSalidasPorBanda();
@@ -3070,6 +3150,7 @@ void loop() {
     ultimoEquipos = ahora;
     asegurarPidAntesDeEspera_();
     aplicarEquiposDesdeFirebase();
+    aplicarNanoYRecircSiHaceFalta_();
     aplicarCalefactorRapido_();
 #if CONTROL_PID_TEMP_ACTIVO
     leerSetupTemperaturaDesdeFirebase();

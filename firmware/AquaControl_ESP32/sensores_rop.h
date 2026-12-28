@@ -112,6 +112,12 @@ inline bool sondaConectada() { return sondaActiva(); }
 
 inline float ropMv() { return ultimaLectura(); }
 
+/** Lectura local para GPIO14/GPIO18. No espera el ciclo de publicación. */
+inline void leerParaSalida() {
+  ultimaLecturaMs() = millis();
+  ultimaLectura() = leerSensor_();
+}
+
 inline bool procedimientoPublicar() {
   procedimientoLeer();
   if (rutaTanqueBase.length() == 0) return false;
