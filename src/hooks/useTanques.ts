@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { firebaseDisponible } from "../config/firebase";
-import { completarVariablesTanquesExistentes } from "../services/tanquesAdminService";
 import { suscribirTanques } from "../services/tanquesFirebase";
 import type { Tanque } from "../types/tanque";
+import { aplicarOverridesLista } from "../utils/controlOverrides";
 import { useSesion } from "./useSesion";
 
 /**
  * Tanques en vivo desde /{USUARIO}/TANQUES/.
- * Sin sesión iniciada no muestra datos de prueba.
+ * Solo lectura: sensores y heartbeat los escribe la ESP32.
+ * La app escribe en Firebase únicamente cuando el usuario guarda
+ * (setpoints, equipos, nitritos, producción, etc.).
  */
 export function useTanques() {
   const { sesion } = useSesion();
@@ -21,31 +23,20 @@ export function useTanques() {
       return;
     }
 
-    let cancelar: (() => void) | null = null;
-    let cancelado = false;
-
     setCargando(true);
 
-    void completarVariablesTanquesExistentes(
+    const cancelar = suscribirTanques(
       sesion.usuario,
-      sesion.clave,
-    ).finally(() => {
-      if (cancelado) return;
-
-      cancelar = suscribirTanques(
-        sesion.usuario,
-        (lista) => {
-          setTanques(lista);
-          setCargando(false);
-        },
-        () => {
-          setCargando(false);
-        },
-      );
-    });
+      (lista) => {
+        setTanques(aplicarOverridesLista(lista));
+        setCargando(false);
+      },
+      () => {
+        setCargando(false);
+      },
+    );
 
     return () => {
-      cancelado = true;
       cancelar?.();
     };
   }, [sesion?.usuario, sesion?.clave]);

@@ -27,8 +27,8 @@ function TankView({
 
   const layout = calcularLayoutTanques(
     tanques.length,
-    compacto ? 340 : 700,
-    compacto ? 175 : 400,
+    compacto ? 340 : 560,
+    compacto ? 150 : 480,
     compacto
   );
   const { radio, posiciones } = layout;
@@ -53,10 +53,10 @@ function TankView({
         {!compacto && (
           <text
             x={layout.ancho / 2}
-            y="24"
+            y="18"
             textAnchor="middle"
             fill="white"
-            fontSize="18"
+            fontSize="14"
             fontWeight="bold"
           >
             Vista de granja — {tanques.length} tanques

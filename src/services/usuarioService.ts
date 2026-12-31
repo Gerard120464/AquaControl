@@ -1,6 +1,7 @@
-import { get, ref, update } from "firebase/database";
+import { get, ref } from "firebase/database";
 import { obtenerDatabase } from "../config/firebase";
 import type { NodoUsuarioFirebase } from "../types/firebaseNodos";
+import { escrituraAppUpdateUsuario } from "./firebaseEscritura";
 
 export function leerClaveAppUsuario(
   datos: NodoUsuarioFirebase | null,
@@ -109,14 +110,14 @@ export async function cambiarClaveApp(
     return { ok: false, error: "La clave nueva debe tener al menos 4 caracteres" };
   }
 
-  await update(ref(db, usuario), { clave: claveNueva });
+  await escrituraAppUpdateUsuario(usuario, { clave: claveNueva });
   return { ok: true };
 }
 
 export async function marcarConfigurado(usuario: string): Promise<void> {
   const db = obtenerDatabase();
   if (!db) return;
-  await update(ref(db, usuario), { configurado: true });
+  await escrituraAppUpdateUsuario(usuario, { configurado: true });
 }
 
 export async function contarTanques(usuario: string): Promise<number> {

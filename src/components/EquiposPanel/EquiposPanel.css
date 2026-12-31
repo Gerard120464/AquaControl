@@ -1,0 +1,58 @@
+.equipos-panel__ayuda {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: #8ea3c4;
+  line-height: 1.35;
+}
+
+.equipos-panel__triac {
+  font-size: 10px;
+  color: #ffb347;
+  font-weight: 700;
+}
+
+.equipo-toggle {
+  min-width: 118px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid #3d5278;
+  background: #1b2439;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s, transform 0.15s;
+}
+
+.equipo-toggle--on {
+  border-color: #2ed573;
+  background: rgba(46, 213, 115, 0.12);
+}
+
+.equipo-toggle--off {
+  border-color: #ffca3a;
+  background: rgba(255, 202, 58, 0.08);
+}
+
+.equipo-toggle.on {
+  color: #39ff6d;
+}
+
+.equipo-toggle.off {
+  color: #ffca3a;
+}
+
+.equipo-toggle:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.equipo-toggle:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.equipos-panel__error {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #ffb3b3;
+}

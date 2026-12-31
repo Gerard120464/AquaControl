@@ -1,41 +1,116 @@
 import { obtenerDatabase } from "../config/firebase";
 import type { ConfiguracionTarjeta } from "../types/conexion";
-import { formatearMensajeConfigTarjeta } from "../types/protocoloAquaControl";
+import {
+  PORTAL_BASE,
+  lineaRedClaveTanque,
+  urlPortalAplicar,
+} from "../types/portalEsp32";
 import { idTanque } from "./tanquesAdminService";
 import type { NodoTanqueFirebase } from "../types/firebaseNodos";
 import { tarjetaEnLinea } from "../utils/conexionTarjeta";
 import { get, ref } from "firebase/database";
 
-export type ResultadoEnvioBluetooth =
-  | { ok: true; modo: "bluetooth" | "simulacion"; mensaje: string }
+export type ResultadoEnvioTarjeta =
+  | {
+      ok: true;
+      modo: "auto_pc" | "wifi" | "wifi_navegacion";
+      mensaje: string;
+      url?: string;
+    }
   | { ok: false; error: string };
 
 /**
- * Envía RED,CLAVE_WIFI,USUARIO,CLAVE_APP,numero a la tarjeta.
- * Identificación: USUARIO + RED + número de tanque.
+ * Envío a la tarjeta.
+ * En PC con `npm run dev`: el sistema cambia a AquaControl-Setup, envía y
+ * restaura el WiFi anterior (sin intervención del usuario).
  */
 export async function enviarConfiguracionTarjetaBluetooth(
   config: ConfiguracionTarjeta,
-  opciones?: { simular?: boolean },
-): Promise<ResultadoEnvioBluetooth> {
-  const mensaje = formatearMensajeConfigTarjeta({
-    red: config.red,
-    claveWifi: config.claveWifi,
-    usuario: config.usuario,
-    claveApp: config.claveApp,
-    numeroTanque: config.numeroTanque,
-  });
+): Promise<ResultadoEnvioTarjeta> {
+  return enviarConfiguracionPortalWifi(config);
+}
 
-  if (opciones?.simular) {
-    console.info("[AquaControl config tarjeta]", mensaje);
-    await esperar(800);
-    return { ok: true, modo: "simulacion", mensaje };
+export async function enviarConfiguracionPortalWifi(
+  config: ConfiguracionTarjeta,
+): Promise<ResultadoEnvioTarjeta> {
+  const linea = lineaRedClaveTanque(
+    config.red,
+    config.claveWifi,
+    config.numeroTanque,
+  );
+  const url = urlPortalAplicar(linea);
+
+  // 1) Puente automático en el PC (Vite): cambia WiFi, envía, restaura
+  try {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 90_000);
+    const res = await fetch("/api/enviar-tarjeta", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        red: config.red.trim(),
+        claveWifi: config.claveWifi.trim(),
+        numeroTanque: config.numeroTanque,
+      }),
+      signal: ctrl.signal,
+    });
+    window.clearTimeout(timer);
+
+    const data = (await res.json()) as {
+      ok?: boolean;
+      mensaje?: string;
+      error?: string;
+    };
+
+    if (res.ok && data.ok) {
+      return {
+        ok: true,
+        modo: "auto_pc",
+        mensaje:
+          data.mensaje ||
+          `Enviado automáticamente a la tarjeta. Conectará a «${config.red}».`,
+        url,
+      };
+    }
+
+    if (data.error) {
+      // Si el puente existe pero falló (tarjeta apagada), no abrir pestaña al azar
+      return { ok: false, error: data.error };
+    }
+  } catch {
+    // Sin puente (app publicada en GitHub Pages, etc.) → intento directo
+  }
+
+  // 2) Ya estás en AquaControl-Setup: HTTP directo
+  try {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 6_000);
+    const res = await fetch(url, {
+      method: "GET",
+      mode: "cors",
+      cache: "no-store",
+      signal: ctrl.signal,
+    });
+    window.clearTimeout(timer);
+
+    if (res.ok) {
+      return {
+        ok: true,
+        modo: "wifi",
+        url,
+        mensaje: `Enviado a ${PORTAL_BASE}. La tarjeta conectará a «${config.red}».`,
+      };
+    }
+  } catch {
+    /* portal no alcanzable */
   }
 
   return {
     ok: false,
     error:
-      "En iPhone usa el portal WiFi AquaControl-Setup. En PC copia la línea al Monitor Serie USB.",
+      "No se pudo enviar a la tarjeta. Usa la app en el PC con «npm run dev» " +
+      "(envío automático) y enciende la tarjeta en modo portal. " +
+      `Portal: ${PORTAL_BASE}`,
   };
 }
 

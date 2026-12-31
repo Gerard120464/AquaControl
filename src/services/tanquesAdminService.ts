@@ -1,7 +1,13 @@
-import { get, ref, remove, set, update } from "firebase/database";
+import { get, ref } from "firebase/database";
 import { obtenerDatabase } from "../config/firebase";
 import type { NodoTanqueFirebase } from "../types/firebaseNodos";
 import { tarjetaEnLinea } from "../utils/conexionTarjeta";
+import {
+  escrituraAppRemove,
+  escrituraAppSetTanqueNuevo,
+  escrituraAppSetTanques,
+  escrituraAppUpdateUsuario,
+} from "./firebaseEscritura";
 import { asegurarAccesoApp, marcarConfigurado } from "./usuarioService";
 
 export function idTanque(numero: number): string {
@@ -21,16 +27,28 @@ export function plantillaTanque(numero: number): NodoTanqueFirebase {
     enUso: true,
     estado: "normal",
     conectado: "0",
-    oxigeno: 0,
-    tds: 0,
-    ph: 7,
-    temperatura: 0,
-    temperaturaExterna: 0,
-    flujo: 0,
-    humedad: 0,
+    /* Sensores y setup_* los crea la ESP32 al conectar — la app no los escribe */
     nitritos: 0,
     nitratos: 0,
     amoniaco: 0,
+    alimentacion: 0,
+    equipos: {
+      calentador: "apagado",
+      humedificador: "apagado",
+      nanoburbujas: "apagado",
+      recirculador: "apagado",
+      correctorPh: "apagado",
+      alimentador: "apagado",
+      iluminacion: "apagado",
+      reserva: "apagado",
+    },
+    produccion: {
+      biomasa: 0,
+      peces: 0,
+      pesoPromedio: 0,
+      conversion: 0,
+      semanas: 0,
+    },
   };
 }
 
@@ -77,8 +95,8 @@ export async function crearTanquesIniciales(
     payload[id] = plantillaTanque(i);
   }
 
-  await set(ref(db, `${usuario}/TANQUES`), payload);
-  await update(ref(db, usuario), { configurado: true, conectado: "0" });
+  await escrituraAppSetTanques(`${usuario}/TANQUES`, payload);
+  await escrituraAppUpdateUsuario(usuario, { configurado: true, conectado: "0" });
   await marcarConfigurado(usuario);
 
   return ids;
@@ -98,7 +116,7 @@ export async function crearTanqueSiFalta(
   const existente = await leerNodoTanque(usuario, id);
   if (existente) return id;
 
-  await set(ref(db, `${usuario}/TANQUES/${id}`), plantillaTanque(numero));
+  await escrituraAppSetTanqueNuevo(`${usuario}/TANQUES/${id}`, plantillaTanque(numero));
   return id;
 }
 
@@ -119,20 +137,17 @@ export async function agregarTanque(
     ) + 1;
 
   const id = idTanque(siguiente);
-  await set(ref(db, `${usuario}/TANQUES/${id}`), plantillaTanque(siguiente));
+  await escrituraAppSetTanqueNuevo(`${usuario}/TANQUES/${id}`, plantillaTanque(siguiente));
   return id;
 }
 
-/** Tanque sin tarjeta vinculada y con valores iniciales de plantilla. */
+/** Tanque sin tarjeta vinculada y sin lecturas de sensores de la ESP32. */
 export function esTanqueVacio(nodo: NodoTanqueFirebase): boolean {
   if (tarjetaEnLinea(nodo)) return false;
 
   if (nodo.registro && Object.keys(nodo.registro).length > 0) return false;
 
-  const numero = nodo.numero ?? numeroDesdeIdTanque(nodo.nombre ?? "");
-  const base = plantillaTanque(numero > 0 ? numero : 1);
-
-  const campos: (keyof NodoTanqueFirebase)[] = [
+  const camposEsp32: (keyof NodoTanqueFirebase)[] = [
     "oxigeno",
     "tds",
     "ph",
@@ -140,63 +155,18 @@ export function esTanqueVacio(nodo: NodoTanqueFirebase): boolean {
     "temperaturaExterna",
     "flujo",
     "humedad",
+    "orp",
+    "luminosidad",
+    "turbidez",
   ];
 
-  for (const campo of campos) {
+  for (const campo of camposEsp32) {
     const valor = nodo[campo];
-    const defecto = base[campo];
     if (valor === undefined || valor === null) continue;
-    if (Number(valor) !== Number(defecto)) return false;
+    if (Number(valor) !== 0) return false;
   }
 
   return true;
-}
-
-/** Agrega variables faltantes en tanques ya creados (migración). */
-export async function completarVariablesTanquesExistentes(
-  usuario: string,
-  clave: string,
-): Promise<void> {
-  const db = obtenerDatabase();
-  if (!db) return;
-
-  await asegurarAccesoApp(usuario, clave);
-
-  const ids = await listarIdsTanques(usuario);
-  const clavesVariables: (keyof NodoTanqueFirebase)[] = [
-    "oxigeno",
-    "tds",
-    "ph",
-    "temperatura",
-    "temperaturaExterna",
-    "flujo",
-    "humedad",
-    "nitritos",
-    "nitratos",
-    "amoniaco",
-  ];
-
-  for (const id of ids) {
-    const nodo = await leerNodoTanque(usuario, id);
-    if (!nodo) continue;
-
-    const numero = nodo.numero ?? numeroDesdeIdTanque(id);
-    const plantilla = plantillaTanque(numero > 0 ? numero : 1);
-    const patch: Record<string, number> = {};
-
-    for (const campo of clavesVariables) {
-      if (nodo[campo] === undefined || nodo[campo] === null) {
-        const valor = plantilla[campo];
-        if (typeof valor === "number") {
-          patch[campo] = valor;
-        }
-      }
-    }
-
-    if (Object.keys(patch).length > 0) {
-      await update(ref(db, `${usuario}/TANQUES/${id}`), patch);
-    }
-  }
 }
 
 export async function leerNodoTanque(
@@ -255,5 +225,5 @@ export async function eliminarTanque(
     throw new Error(evaluacion.motivo);
   }
 
-  await remove(ref(db, `${usuario}/TANQUES/${tanqueId}`));
+  await escrituraAppRemove(`${usuario}/TANQUES/${tanqueId}`);
 }

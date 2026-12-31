@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import EspecieTanqueConfig from "../../components/EspecieTanqueConfig/EspecieTanqueConfig";
 import { useEffect } from "react";
 import { useConfiguracion } from "../../hooks/useConfiguracion";
 import { APP_VERSION } from "../../constants/appVersion";
@@ -187,6 +188,12 @@ export default function Configuracion() {
                   Tanque (+)
                 </button>
               </div>
+              <EspecieTanqueConfig
+                usuario={sesion.usuario}
+                clave={sesion.clave}
+                tanqueIds={tanques}
+                cargandoGlobal={cargando}
+              />
             </>
           )}
         </section>

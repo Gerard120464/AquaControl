@@ -60,7 +60,9 @@ export default function CalidadAguaForm({
       </header>
 
       <div className="calidad-agua__grid">
-        {VARIABLES_USUARIO.map((item) => (
+        {VARIABLES_USUARIO.filter(
+          (item) => !("soloLectura" in item && item.soloLectura),
+        ).map((item) => (
           <label className="calidad-agua__campo" key={item.key}>
             <span>
               {item.icono} {item.label}

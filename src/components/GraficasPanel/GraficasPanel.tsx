@@ -1,6 +1,7 @@
 import type { Tanque } from "../../types/tanque";
 import { useHistoricoSensor } from "../../hooks/useHistoricoSensor";
 import {
+  combinarHistoricoConEnVivo,
   tanqueTieneHistorico,
   tanqueTieneLecturaEnVivo,
   tanqueTieneSensoresReportados,
@@ -21,28 +22,84 @@ function ultimoValor(
 }
 
 export default function GraficasPanel({ tanque, usuario }: Props) {
-  const historicoOxigeno = useHistoricoSensor(usuario, tanque.id, "oxigeno");
   const historicoTemperatura = useHistoricoSensor(
     usuario,
     tanque.id,
     "temperatura",
   );
+  const historicoTemperaturaExterna = useHistoricoSensor(
+    usuario,
+    tanque.id,
+    "temperaturaExterna",
+  );
+  const historicoHumedad = useHistoricoSensor(usuario, tanque.id, "humedad");
+  const historicoOxigeno = useHistoricoSensor(usuario, tanque.id, "oxigeno");
+  const historicoTds = useHistoricoSensor(usuario, tanque.id, "tds");
+  const historicoPh = useHistoricoSensor(usuario, tanque.id, "ph");
 
   const lecturaEnVivo = tanqueTieneLecturaEnVivo(tanque);
   const sensoresReportados = tanqueTieneSensoresReportados(tanque);
   const tieneHistorico = tanqueTieneHistorico({
-    oxigeno: historicoOxigeno,
     temperatura: historicoTemperatura,
+    temperaturaExterna: historicoTemperaturaExterna,
+    humedad: historicoHumedad,
+    oxigeno: historicoOxigeno,
+    tds: historicoTds,
+    ph: historicoPh,
   });
 
-  const mostrarOxigeno = historicoOxigeno.length > 0;
-  const mostrarTemperatura = historicoTemperatura.length > 0;
-  const valorOxigeno = lecturaEnVivo
-    ? tanque.sensores.oxigeno
-    : ultimoValor(historicoOxigeno, tanque.sensores.oxigeno);
   const valorTemperatura = lecturaEnVivo
     ? tanque.sensores.temperatura
     : ultimoValor(historicoTemperatura, tanque.sensores.temperatura);
+  const valorTemperaturaExterna = lecturaEnVivo
+    ? tanque.sensores.temperaturaExterna
+    : ultimoValor(
+        historicoTemperaturaExterna,
+        tanque.sensores.temperaturaExterna,
+      );
+  const valorHumedad = lecturaEnVivo
+    ? tanque.sensores.humedad
+    : ultimoValor(historicoHumedad, tanque.sensores.humedad);
+  const valorOxigeno = lecturaEnVivo
+    ? tanque.sensores.oxigeno
+    : ultimoValor(historicoOxigeno, tanque.sensores.oxigeno);
+  const valorTds = lecturaEnVivo
+    ? tanque.sensores.tds
+    : ultimoValor(historicoTds, tanque.sensores.tds);
+  const valorPh = lecturaEnVivo
+    ? tanque.sensores.ph
+    : ultimoValor(historicoPh, tanque.sensores.ph);
+
+  const serieTemperatura = combinarHistoricoConEnVivo(
+    historicoTemperatura,
+    valorTemperatura,
+    lecturaEnVivo,
+  );
+  const serieTemperaturaExterna = combinarHistoricoConEnVivo(
+    historicoTemperaturaExterna,
+    valorTemperaturaExterna,
+    lecturaEnVivo,
+  );
+  const serieHumedad = combinarHistoricoConEnVivo(
+    historicoHumedad,
+    valorHumedad,
+    lecturaEnVivo,
+  );
+  const serieOxigeno = combinarHistoricoConEnVivo(
+    historicoOxigeno,
+    valorOxigeno,
+    lecturaEnVivo,
+  );
+  const serieTds = combinarHistoricoConEnVivo(
+    historicoTds,
+    valorTds,
+    lecturaEnVivo,
+  );
+  const seriePh = combinarHistoricoConEnVivo(
+    historicoPh,
+    valorPh,
+    lecturaEnVivo,
+  );
 
   return (
     <div className="panel-graficas">
@@ -63,47 +120,82 @@ export default function GraficasPanel({ tanque, usuario }: Props) {
             <code>
               {usuario ?? "?"}/TANQUES/{tanque.id}/historico/
             </code>
-            . Vincule la tarjeta en Configuración → ESP32 / WiFi.
+            . La tarjeta guarda un punto cada 5 min (288/día).
           </small>
         </div>
       ) : !tieneHistorico ? (
         <div className="panel-graficas__sin-datos">
           <p>
-            Lectura actual: O₂ {tanque.sensores.oxigeno} · T{" "}
-            {tanque.sensores.temperatura}°C
+            Lectura actual: T {tanque.sensores.temperatura}°C · O₂{" "}
+            {tanque.sensores.oxigeno} · DST {tanque.sensores.tds} · pH{" "}
+            {tanque.sensores.ph}
           </p>
           <small>
-            El histórico se guarda en Firebase bajo{" "}
-            <code>historico/temperatura</code> y <code>historico/oxigeno</code>{" "}
-            (clave cada 10 min, últimos 7 días). Con pocos puntos la línea
-            aparece al acumular lecturas.
+            El histórico se acumula cada 5 min. La gráfica aparece al acumular
+            puntos.
           </small>
         </div>
       ) : (
         <div className="panel-graficas__contenido">
-          {mostrarOxigeno && (
-            <HistoricoChart
-              chartId={`${tanque.id}-oxigeno`}
-              titulo="💨 Oxígeno disuelto"
-              valorActual={valorOxigeno}
-              unidad="mg/L"
-              color="#4fc3f7"
-              datos={historicoOxigeno}
-              periodoHoras={168}
-            />
-          )}
+          <HistoricoChart
+            chartId={`${tanque.id}-temperatura`}
+            titulo="🌡 Temp. agua"
+            valorActual={valorTemperatura}
+            unidad="°C"
+            color="#d84315"
+            datos={serieTemperatura}
+            periodoHoras={24}
+          />
 
-          {mostrarTemperatura && (
-            <HistoricoChart
-              chartId={`${tanque.id}-temperatura`}
-              titulo="🌡 Temperatura del agua"
-              valorActual={valorTemperatura}
-              unidad="°C"
-              color="#ff8a65"
-              datos={historicoTemperatura}
-              periodoHoras={168}
-            />
-          )}
+          <HistoricoChart
+            chartId={`${tanque.id}-temperatura-externa`}
+            titulo="🌤 Temp. externa"
+            valorActual={valorTemperaturaExterna}
+            unidad="°C"
+            color="#e65100"
+            datos={serieTemperaturaExterna}
+            periodoHoras={24}
+          />
+
+          <HistoricoChart
+            chartId={`${tanque.id}-humedad`}
+            titulo="💦 Humedad"
+            valorActual={valorHumedad}
+            unidad="%"
+            color="#1565c0"
+            datos={serieHumedad}
+            periodoHoras={24}
+          />
+
+          <HistoricoChart
+            chartId={`${tanque.id}-oxigeno`}
+            titulo="💨 O₂"
+            valorActual={valorOxigeno}
+            unidad="mg/L"
+            color="#00897b"
+            datos={serieOxigeno}
+            periodoHoras={24}
+          />
+
+          <HistoricoChart
+            chartId={`${tanque.id}-tds`}
+            titulo="💧 DST"
+            valorActual={valorTds}
+            unidad="ppm"
+            color="#5e35b1"
+            datos={serieTds}
+            periodoHoras={24}
+          />
+
+          <HistoricoChart
+            chartId={`${tanque.id}-ph`}
+            titulo="🧪 pH"
+            valorActual={valorPh}
+            unidad=""
+            color="#c62828"
+            datos={seriePh}
+            periodoHoras={24}
+          />
         </div>
       )}
     </div>
