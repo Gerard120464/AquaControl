@@ -2975,11 +2975,13 @@ static bool salidasOnOffEnTarea_ = false;
 
 /**
  * GPIO14 nanoburbujas y GPIO18 recirculación: ON/OFF con la sonda local.
+ * La turbidez fuera de banda pide solo GPIO18. GPIO19 recambio no entra por turbidez.
  * No espera el ciclo de 5 s ni el valor ya publicado en el servidor.
  */
 void aplicarNanoYRecircLocal_() {
   SensorOxigeno::leerParaSalida();
   SensorRop::leerParaSalida();
+  SensorFlujo::leerParaSalida();
 
   float hist = 0.0f;
   uint8_t sent = 0;
@@ -3004,6 +3006,14 @@ void aplicarNanoYRecircLocal_() {
     pideRecirc = true;
   }
 
+  const float turb = SensorFlujo::ultimaLectura();
+  const float spTurb = EepromControl::transparenciaObjetivo();
+  bandaAlarma_("turbidez", 10.0f, 1, hist, sent, false);
+  if (SensorFlujo::valorValido(turb) &&
+      lecturaFueraDeBanda_(turb, spTurb, hist, sent)) {
+    pideRecirc = true;
+  }
+
   const bool nanoOn = pideNano && ControlPidO2::activo();
   const bool recircOn = pideRecirc && ControlPidRop::activo_();
   digitalWrite(PIN_SAL_NANOBURBUJAS, nanoOn ? HIGH : LOW);
@@ -3016,8 +3026,9 @@ void aplicarNanoYRecircLocal_() {
     primera = false;
     ultimoNano = nanoOn;
     ultimoRecirc = recircOn;
-    Serial.printf("[SALIDAS] nano GPIO14 %s | recirc GPIO18 %s | O2=%.2f ORP=%.0f\n",
-                  nanoOn ? "ON" : "OFF", recircOn ? "ON" : "OFF", o2, rop);
+    Serial.printf(
+        "[SALIDAS] nano GPIO14 %s | recirc GPIO18 %s | O2=%.2f ORP=%.0f turb=%.1f\n",
+        nanoOn ? "ON" : "OFF", recircOn ? "ON" : "OFF", o2, rop, turb);
   }
 }
 
