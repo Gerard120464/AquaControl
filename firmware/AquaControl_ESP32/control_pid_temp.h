@@ -183,6 +183,19 @@ inline float& potenciaPct_() {
   static float v = 0.0f;
   return v;
 }
+/** Potencia que mantenía el agua quieta justo bajo el ajuste. */
+inline float& potenciaSosten_() {
+  static float v = 0.0f;
+  return v;
+}
+inline bool& cortePorAjuste_() {
+  static bool v = false;
+  return v;
+}
+inline float& tempControlAnterior_() {
+  static float v = NAN;
+  return v;
+}
 inline float& anguloGrados_() {
   static float v = 180.0f;
   return v;
@@ -332,6 +345,68 @@ inline void forzarApagadoSinLock_() {
   derivLista_() = false;
 }
 
+/** Corte al llegar al ajuste: GPIO13 queda en 0 %.
+ *  La integral de calentamiento se borra para no volver al 100 %.
+ *  La potencia de sostenimiento se guarda aparte y se usa al bajar del ajuste. */
+inline void cortarPorAjusteSinLock_() {
+  cortePorAjuste_() = true;
+  aplicarPotencia_(0.0f);
+  portENTER_CRITICAL(&muxTriac_());
+  dispararHabilitado() = false;
+  portEXIT_CRITICAL(&muxTriac_());
+  digitalWrite(PIN_TRIAC_CALENTADOR, LOW);
+  integral_() = 0.0f;
+  derivLista_() = false;
+}
+
+inline void reanudarTrasCorte_(float temperatura, float sp) {
+  if (!cortePorAjuste_()) return;
+  cortePorAjuste_() = false;
+  const float err = sp - temperatura;
+  if (err <= 0.0f || ki() <= 0.001f) return;
+  float hold = potenciaSosten_();
+  if (hold < 1.0f && err <= 0.75f) {
+    hold = kp() * err;
+    if (hold < 25.0f) hold = 25.0f;
+    if (hold > 45.0f) hold = 45.0f;
+  }
+  if (hold < 1.0f) return;
+  float i = (hold - kp() * err) / ki();
+  if (i < 0.0f) i = 0.0f;
+  integral_() = i;
+  derivLista_() = false;
+  Serial.printf("[PID Temp] reanuda sosten=%.0f%% T=%.2f°C\n", hold, temperatura);
+}
+
+inline void aprenderSosten_(float temperatura, float sp) {
+  const float tPrev = tempControlAnterior_();
+  const float err = sp - temperatura;
+  if (isnan(tPrev) || err <= 0.0f || err > 0.50f) return;
+  if (fabsf(temperatura - tPrev) >= 0.01f) return;
+  const float p = potenciaPct_();
+  if (p < 1.0f) return;
+  if (potenciaSosten_() < 1.0f) {
+    potenciaSosten_() = p;
+  } else {
+    potenciaSosten_() = 0.85f * potenciaSosten_() + 0.15f * p;
+  }
+}
+
+inline void limitarCercaDelAjuste_(float temperatura, float sp) {
+  const float err = sp - temperatura;
+  if (err <= 0.0f || err > 0.75f) return;
+  float techo = 45.0f;
+  if (potenciaSosten_() > 1.0f) techo = potenciaSosten_() + 20.0f;
+  if (techo > 70.0f) techo = 70.0f;
+  if (potenciaPct_() <= techo) return;
+  const float exceso = potenciaPct_() - techo;
+  if (ki() > 0.001f) {
+    integral_() -= exceso / ki();
+    if (integral_() < 0.0f) integral_() = 0.0f;
+  }
+  aplicarPotencia_(techo);
+}
+
 inline void forzarApagado() {
   tomarPid_();
   forzarApagadoSinLock_();
@@ -346,6 +421,9 @@ inline void setActivo(bool on) {
   }
   activo() = on;
   if (!on) {
+    potenciaSosten_() = 0.0f;
+    cortePorAjuste_() = false;
+    tempControlAnterior_() = NAN;
     forzarApagadoSinLock_();
     soltarPid_();
     return;
@@ -361,6 +439,11 @@ inline void setSetpoint(float t) {
   if (t < 5.0f) t = 5.0f;
   if (t > 45.0f) t = 45.0f;
   tomarPid_();
+  if (fabsf(t - setpointRef_()) > 0.05f) {
+    potenciaSosten_() = 0.0f;
+    cortePorAjuste_() = false;
+    tempControlAnterior_() = NAN;
+  }
   setpointRef_() = t;
   soltarPid_();
 }
@@ -394,6 +477,9 @@ inline bool estaActivo() { return activo(); }
 inline void cicloControl_() {
   tomarPid_();
   if (!activo()) {
+    potenciaSosten_() = 0.0f;
+    cortePorAjuste_() = false;
+    tempControlAnterior_() = NAN;
     forzarApagadoSinLock_();
     soltarPid_();
     return;
@@ -409,6 +495,9 @@ inline void cicloControl_() {
   float t = SensorDs18b20::temperaturaAgua();
   const float sp = setpointRef_();
   if (!SensorDs18b20::valorValido(t)) {
+    potenciaSosten_() = 0.0f;
+    cortePorAjuste_() = false;
+    tempControlAnterior_() = NAN;
     forzarApagadoSinLock_();
     soltarPid_();
     Serial.println("[PID Temp] Sin T válida — potencia 0 %");
@@ -416,13 +505,18 @@ inline void cicloControl_() {
   }
 
   if (t >= sp) {
-    forzarApagadoSinLock_();
+    cortarPorAjusteSinLock_();
+    tempControlAnterior_() = t;
     soltarPid_();
     Serial.printf("[PID Temp] T=%.2f°C >= sp=%.1f — potencia 0 %%\n", t, sp);
     return;
   }
 
+  reanudarTrasCorte_(t, sp);
   calcularPid_(t, dtSeg);
+  limitarCercaDelAjuste_(t, sp);
+  aprenderSosten_(t, sp);
+  tempControlAnterior_() = t;
   const float p = potencia();
   const float ang = angulo();
   const uint32_t d = delayDisparoUs();
